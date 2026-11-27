@@ -4,6 +4,8 @@ VIctory on an RX 7900 XTX ([avatarmanz/VIctory-7900XTX](https://github.com/avata
 with the title's own **keyboard and mouse** (see [Keyboard and mouse](#keyboard-and-mouse-retail-1021-off-by-default-while-tested)).
 The machine it is played on, its settings (`scripts\robot-boy.ps1`) and what they
 measured: [docs/robot-boy.md](docs/robot-boy.md).
+How the keyboard and mouse work, every patch and what is missing:
+[docs/keyboard-mouse.md](docs/keyboard-mouse.md).
 That is a fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files the user supplies.
 
@@ -189,6 +191,8 @@ Z/Q/S/D to move (AZERTY; the keys go by the layout), Space, Shift, Ctrl, E, R,
 the mouse buttons, Esc for the pause menu, Enter and Backspace in menus.
 A key changed in the tab applies to the bindings the title makes afterwards
 (its next screens and loads).
+
+How it works, every switch and the probe: [docs/keyboard-mouse.md](docs/keyboard-mouse.md).
 
 Not there yet: a key is bound beside a pad button, so one key moves every
 action of that button; the mouse wheel; keyboard icons in place of the pad's;

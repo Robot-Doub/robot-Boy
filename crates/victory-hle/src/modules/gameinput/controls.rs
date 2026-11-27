@@ -538,7 +538,7 @@ pub(crate) fn render(controls: &Controls) -> String {
         }
     }
     text.push_str(&format!(
-        "\n[souris]\nsensibilite = {:.2}   # deviation de la camera par point de souris (0 : souris coupee)\ninverser_y = {}     # oui : pousser la souris vers l'avant regarde vers le bas\n",
+        "\n[souris]\nsensibilite = {:.2}   # the camera's turn per mouse count (0: the mouse off)\ninverser_y = {}     # oui: pushing the mouse forward looks down\n",
         controls.mouse_gain,
         if controls.invert_y { "oui" } else { "non" }
     ));
