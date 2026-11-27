@@ -1,7 +1,7 @@
 //! The player's keys and mouse settings: `controles.toml` (in the folder
 //! the port runs from, or `VICTORY_CONTROLS`). One line per action of the
 //! title's controls, by section as the title lists them (Settings,
-//! Controls, Overview), `action = TOUCHE  # libellé`; then the menus' keys
+//! Controls, Overview), `action = KEY  # label`; then the menus' keys
 //! and the mouse. The settings page (`super::page`) changes it while the
 //! title runs, and every change is written back at once. Keys are Windows
 //! virtual keys, so they go by the layout: AZERTY's Z is the key printed Z.
@@ -518,16 +518,16 @@ fn out_with_mouse(controls: Controls, (mouse_gain, invert_y): (f32, bool)) -> Co
 /// The file for `controls`.
 pub(crate) fn render(controls: &Controls) -> String {
     let mut text = String::from(
-        "# Touches de Victory (GTA6). Modifiables aussi dans le jeu : Parametres > Clavier et souris\n\
-         # (chaque changement y est ecrit ici aussitot ; un changement fait ici compte au prochain lancement).\n\
+        "# Victory's keys (GTA6). They can also be changed in the game: Settings > Clavier et souris\n\
+         # (every change there is written here at once; a change made here counts from the next start).\n\
          #\n\
-         # Une ligne par action, par section comme dans le jeu : action = TOUCHE  # libelle.\n\
-         # TOUCHE : la lettre imprimee sur la touche (A a Z, AZERTY compris), 0 a 9, F1 a F24, ESPACE, SHIFT,\n\
+         # One line per action, by section as in the game: action = KEY  # label.\n\
+         # KEY: the letter printed on the key (A to Z, AZERTY too), 0 to 9, F1 to F24, ESPACE, SHIFT,\n\
          #   SHIFT_DROIT, CTRL, CTRL_DROIT, ALT, ALT_GR, TAB, ENTREE, RETOUR, ECHAP, HAUT, BAS, GAUCHE, DROITE,\n\
-         #   INSER, SUPPR, DEBUT, FIN, PAGE_HAUT, PAGE_BAS, PAVE_0 a PAVE_9, CLIC_GAUCHE, CLIC_DROIT, CLIC_MILIEU,\n\
-         #   SOURIS4, SOURIS5, VK_xx (code de touche Windows en hexadecimal), AUCUNE.\n\
-         # En attendant le clavier natif du jeu, des actions de sections differentes partagent leur touche\n\
-         #   (Tirer a pied et Accelerer en vehicule, par exemple) : changer l'une change les autres.\n",
+         #   INSER, SUPPR, DEBUT, FIN, PAGE_HAUT, PAGE_BAS, PAVE_0 to PAVE_9, CLIC_GAUCHE, CLIC_DROIT, CLIC_MILIEU,\n\
+         #   SOURIS4, SOURIS5, VK_xx (a Windows virtual-key code in hexadecimal), AUCUNE (none).\n\
+         # Until each key is bound to one action of the game, actions of different sections on one pad\n\
+         #   button share their key (Fire on foot and Accelerate in a vehicle, say): changing one changes the others.\n",
     );
     text.push_str(&format!("version = {VERSION}\n"));
     for (s, (_, name)) in SECTIONS.iter().enumerate() {
