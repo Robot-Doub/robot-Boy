@@ -117,7 +117,7 @@ model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
 tools, and your own dump of the title.
 
 ```powershell
-git clone <this repository's address> robot-Boy
+git clone https://github.com/Robot-Doub/robot-Boy.git
 cd robot-Boy
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --profile diag -p victory --features diagnostics
