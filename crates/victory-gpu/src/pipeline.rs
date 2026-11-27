@@ -473,15 +473,6 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Host pipelines made, loaded from the library, and title pipelines started
-/// early, since the start (the panel's lines).
-#[cfg(windows)]
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-pub(crate) fn pipeline_counts() -> [u64; 3] {
-    use std::sync::atomic::Ordering::Relaxed;
-    [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), library::EARLY.load(Relaxed)]
-}
-
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -59,8 +59,8 @@ pause menu's time included):
 | 5 | 10 | 111 | 9.1 | 90 ms | 34 ms, 81 MB | 25 ms, 29 MB | 4759 |
 | 6 | 19 | 86 | 11.7 | 76 ms | 27 ms, 77 MB | 22 ms, 29 MB | 3683 |
 
-So about **86-110 ms a frame (9-12 fps)**, most of it on the submitting
-thread. Earlier the same day, two runs in different scenes, the first without these
+So about **86-110 ms a frame (9-12 fps)** by the log's medians, most of it on
+the submitting thread; while playing, **10-15 fps** is what is seen, never more. Earlier the same day, two runs in different scenes, the first without these
 settings and the second with them, gave: preparing 132 to 69 ms, copying back
 62 to 21 ms, the write guards' lock waits 75 to 5 ms (`VICTORY_PORT_GUARD`),
 descriptor pages read again 123 to 16 a frame (`VICTORY_PORT_DESCRIPTORS`).
