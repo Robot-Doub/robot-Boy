@@ -391,6 +391,51 @@ pub(crate) fn keep_freed() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
 }
 
+/// Whether the PC's memory shared with the card (DXGI's non-local segment) is
+/// close to its budget. Every admission rule in this crate reads only the
+/// card's own budget ([`Host::video_memory`]'s first two of four); this is the
+/// other half. At the entry into the city the shared segment stood at 107 % of
+/// its budget (7,734 of 7,221 MB) and the allocation that failed was a 4 MiB
+/// scratch chunk ([`take_chunk`]), which killed the list it belonged to.
+///
+/// Asked by every rule that keeps something in the segment, some of them many
+/// times a frame, and each look is two queries to DXGI: cached for a tenth of
+/// a second, as [`crate::resource::room_lately`].
+pub(crate) fn non_local_tight() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // What must stay between the segment's use and its budget, for what is
+    // about to be asked of it: a 4 MiB scratch chunk, a texture's staging and
+    // a submission's sends.
+    const RESERVE: u64 = 256 << 20;
+    // The tenth of a second of the last asking, counted from 1, and its
+    // answer in the lowest bit.
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = coarse_ms() / 100 + 1;
+    let last = LAST.load(Relaxed);
+    if last >> 1 == tenth {
+        return last & 1 != 0;
+    }
+    let memory = host().and_then(|h| h.video_memory());
+    let tight = memory.is_some_and(|[_, _, budget, used]| {
+        used.saturating_add(RESERVE) >= budget.saturating_sub(RESERVE)
+    });
+    LAST.store((tenth << 1) | u64::from(tight), Relaxed);
+    if tight {
+        // Said once: the rules below then keep less, and the log tells why.
+        static SAID: OnceLock<()> = OnceLock::new();
+        if let Some([_, _, budget, used]) = memory {
+            SAID.get_or_init(|| {
+                tracing::info!(
+                    non_local_budget_mb = budget >> 20,
+                    non_local_used_mb = used >> 20,
+                    "the PC's shared memory with the card is tight; reserves cut"
+                );
+            });
+        }
+    }
+    tight
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
 /// buffers, loose shadows, and the mapped pipeline library), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
@@ -881,6 +926,12 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// cost 0.68 MB of private memory in run 69: 431 MB for the 632 the title
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Signed sum of the negative deltas seen while lists were made, in bytes.
+/// `LISTS` holds the signed sum of all deltas; this one isolates the shrink
+/// side so a reader can tell fabrication cost from other threads' commits.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) static LIST_SHRINK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
@@ -2016,6 +2067,12 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
+/// The same while the PC's memory shared with the card is tight
+/// ([`non_local_tight`]): 128 MiB, what [`SPARE_MOST`] leaves — enough for the
+/// frame in hand, where a gigabyte would sit in the segment that stood at
+/// 107 % of its budget when a 4 MiB chunk's allocation killed a list (7,734
+/// of 7,221 MB).
+const SPARE_TIGHT: u64 = 128 << 20;
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2085,7 +2142,8 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
+/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] (past
+/// [`SPARE_TIGHT`] while the PC's memory shared with the card is tight) and
 /// without the pool.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
@@ -2096,7 +2154,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
+                    if non_local_tight() { SPARE_TIGHT } else { SPARE_KEPT }
+                } else {
+                    SPARE_MOST
+                };
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -4222,9 +4284,16 @@ impl Host {
         let list = self.make_list();
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
-        // added as it is, the sum is what counts.)
+        // added as it is, the sum is what counts; the shrink side is kept
+        // apart so a reader can tell this from others' commits.)
         #[cfg(feature = "diagnostics")]
-        LISTS[2].fetch_add(private_bytes().wrapping_sub(before), Ordering::Relaxed);
+        {
+            let grew = private_bytes().wrapping_sub(before);
+            LISTS[2].fetch_add(grew, Ordering::Relaxed);
+            if (grew as i64) < 0 {
+                LIST_SHRINK.fetch_add(grew as i64, Ordering::Relaxed);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         {
             use crate::copystat::{C, add};
@@ -5939,8 +6008,11 @@ impl Host {
         drop(heaps_synced);
         crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
         // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
+        // lists that may read them run (the heaps' thread does it, with
+        // `VICTORY_HEAP_WAITING_ASIDE=1`).
+        if !crate::descriptor::waiting_aside() {
+            crate::descriptor::make_waiting();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();

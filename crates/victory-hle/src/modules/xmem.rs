@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -34,6 +34,19 @@ use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
 
+/// Whether the title's page pool sections are made committed whole
+/// (`SEC_COMMIT`): always under Wine, and with `VICTORY_POOL_COMMIT=1` here.
+/// A committed section can be opened as a host heap (`inplace`'s census:
+/// "refused as a heap until it is made with SEC_COMMIT"), so its windows need
+/// no host copy in the memory shared with the card; the price is the whole
+/// pool charged to the commit limit at once (6.1 GiB asked, error 1450 on a
+/// busy host).
+pub(crate) fn pool_committed() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        on_wine() || std::env::var("VICTORY_POOL_COMMIT").is_ok_and(|v| v.trim() == "1")
+    });
+    *ON
+}
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
@@ -663,7 +676,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             // touched, and committing a reserved one page by page costs a
             // wineserver request each that scans every range committed so
             // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            PAGE_READWRITE | if pool_committed() { SEC_COMMIT } else { SEC_RESERVE },
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
@@ -683,7 +696,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     );
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    victory_gpu::title_memory_section(handle as usize, size as u64, pool_committed());
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -1782,8 +1795,8 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 
 /// Commits the section pages a view shows (once per page, whichever view).
 fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
+    if pool_committed() {
+        return true; // sections are committed whole then
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
@@ -1914,8 +1927,49 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
+/// Figures the title is told instead of the ones we have, from
+/// `VICTORY_TITLE_USED_MB` and `VICTORY_TITLE_LIMIT_MB`: for trying other
+/// budgets without a rebuild.
+#[derive(Clone, Copy)]
+struct Told {
+    used: Option<usize>,
+    limit: Option<usize>,
+}
+
+impl Told {
+    /// What to announce: ours for whichever figure is not overridden.
+    fn announce(&self, limit: usize, used: usize) -> (usize, usize) {
+        (self.limit.unwrap_or(limit), self.used.unwrap_or(used))
+    }
+}
+
+/// `n` MiB from the environment variable `name`, in bytes; a value that is
+/// not a number warns and leaves the figure alone.
+fn title_mb(name: &str) -> Option<usize> {
+    let value = std::env::var(name).ok()?;
+    match value.trim().parse::<u64>() {
+        Ok(n) => Some((n as usize) << 20),
+        Err(_) => {
+            tracing::warn!(name, value, "not a number of MiB; the title is told the usual figure");
+            None
+        }
+    }
+}
+
+/// The title asks every frame; the environment is read at the first asking.
+fn told() -> &'static Told {
+    static TOLD: OnceLock<Told> = OnceLock::new();
+    TOLD.get_or_init(|| Told {
+        used: title_mb("VICTORY_TITLE_USED_MB"),
+        limit: title_mb("VICTORY_TITLE_LIMIT_MB"),
+    })
+}
+
 /// The title's budget and our process's commit as what it uses. No tools
 /// memory: a retail console.
+///
+/// `VICTORY_TITLE_USED_MB` and `VICTORY_TITLE_LIMIT_MB` (MiB) replace the two
+/// figures; unset, the title is told what it is actually given.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -1930,12 +1984,27 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let told = told();
+    let (title_limit, title_used) = told.announce(
+        gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+        counters.PagefileUsage,
+    );
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
+    // One line, at the first asking with either override in force, so a log
+    // shows whether the run was told the figure it asked for.
+    static ANNOUNCED: OnceLock<()> = OnceLock::new();
+    if (told.used.is_some() || told.limit.is_some()) && ANNOUNCED.set(()).is_ok() {
+        tracing::info!(
+            used_mb = stats.title_used >> 20,
+            limit_mb = stats.title_limit >> 20,
+            "memory the title is told it has (VICTORY_TITLE_USED_MB / VICTORY_TITLE_LIMIT_MB)"
+        );
+    }
     // What the title is told, logged at the first asking and at every
     // 1,024th: "used" is all the process has committed, the layer's own
     // memory and the card's included (27 GB in run 60's gameplay against a
@@ -2106,6 +2175,26 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn environment_overrides_the_title_memory() {
+        // Not set (this test does not touch the environment): what the
+        // console profile and our counters give.
+        let told = told();
+        assert!(
+            told.used.is_none() && told.limit.is_none(),
+            "clear VICTORY_TITLE_USED_MB and VICTORY_TITLE_LIMIT_MB for this test"
+        );
+        assert_eq!(told.announce(13 << 30, 27 << 30), (13 << 30, 27 << 30));
+        assert_eq!(title_mb("VICTORY_TITLE_NOT_SET_FOR_THIS_TEST_MB"), None);
+        // Set, alone or both: only the figure named changes.
+        let both = Told { used: Some(2048 << 20), limit: Some(1024 << 20) };
+        assert_eq!(both.announce(13 << 30, 27 << 30), (1024 << 20, 2048 << 20));
+        let used = Told { used: Some(512 << 20), limit: None };
+        assert_eq!(used.announce(13 << 30, 27 << 30), (13 << 30, 512 << 20));
+        let limit = Told { used: None, limit: Some(MIB) };
+        assert_eq!(limit.announce(13 << 30, 27 << 30), (MIB, 27 << 30));
     }
 
     #[test]

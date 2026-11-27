@@ -1029,7 +1029,6 @@ fn log_memory() {
             ("list scratch live", alive[2]),
             ("list scratch spare", alive[4]),
             ("list other uploads", alive[7]),
-            ("private growth making lists", lists[2]),
             ("title window copies", copies[1]),
             ("window pages copied", window[0]),
             ("window held by lists", window[4]),
@@ -1048,9 +1047,16 @@ fn log_memory() {
             ("made shared buffers so far", made[3]),
             ("made card buffers so far", made[5]),
         ];
+        // The growth is signed (another thread giving memory back while a
+        // list is made shows as a fall, as the "more" line prints it), and
+        // the shrink side alone says how much of it is that.
         tracing::info!(
-            "memory by category (VICTORY_MEMORY_CATEGORIES=1, approximate and overlapping, not a sum): {}",
-            category_text(fields)
+            "memory by category (VICTORY_MEMORY_CATEGORIES=1, approximate and overlapping, not a sum): {}, \
+             private growth making lists {:.0} MB, lists made by the host {}, lists shrink {:+.0} MB",
+            category_text(fields),
+            lists[2] as i64 as f64 / (1 << 20) as f64,
+            lists[0],
+            crate::host::LIST_SHRINK.load(Relaxed) as f64 / (1 << 20) as f64,
         );
     }
 }

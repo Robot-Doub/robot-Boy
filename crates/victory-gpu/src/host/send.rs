@@ -118,9 +118,17 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
+/// At most this much is kept while the PC's memory shared with the card is
+/// tight ([`crate::host::non_local_tight`]): 128 MiB, for the submissions in
+/// the air and the frame in hand, where 768 MiB of send memory would sit in
+/// the segment that stood at 107 % of its budget when a 4 MiB chunk's
+/// allocation killed a list (7,734 of 7,221 MB).
+const KEPT_TIGHT: u64 = 128 << 20;
+
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    let most = if on_card() { 256 << 20 } else { 768 << 20 };
+    if crate::host::non_local_tight() { most.min(KEPT_TIGHT) } else { most }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

@@ -2,8 +2,16 @@
 
 VIctory on an RX 7900 XTX ([avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX))
 with the title's own **keyboard and mouse** (see [Keyboard and mouse](#keyboard-and-mouse-retail-1021-off-by-default-while-tested)).
+The machine it is played on, its settings (`scripts\robot-boy.ps1`) and what they
+measured: [docs/robot-boy.md](docs/robot-boy.md).
 That is a fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files the user supplies.
+
+> **Status: experimental.** Tested on one PC (see [Where it stands](#where-it-stands-2026-11-26)).
+> Expect crashes, visual bugs and long first-run stutter. Bug reports with logs are welcome.
+
+**Contents:** [Goal](#the-goal) · [Status](#where-it-stands-2026-11-26) · [Run it](#how-to-run-it) ·
+[What is different](#what-is-different-here) · [Contributing](#contributing) · [Credits](#credits) · [License](#license)
 
 ## The goal
 
@@ -132,6 +140,12 @@ The log reports the provider at context creation and the actual input and
 output sizes at the first successful temporal dispatch. The title profile
 and PC FidelityFX bridge were ported from [DexNom/VIctory](https://github.com/DexNom/VIctory/commit/ab34a8b21477c94da2a6cf07249138e8bc84602e).
 
+On a smaller PC (a 12 GB card, six cores, 16 GB of RAM) start with
+`scripts\play-modest.ps1 -Exe <path>`: it picks the `modest16` preset by the
+RAM it finds, which adds the memory budgets of `docs/modest.md` to the settings
+above and renders 1080p with the title's own 2/3 scale. Every value it fills can
+be overridden by naming it yourself.
+
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter
 name, PCI vendor and device IDs, and dedicated VRAM. Set
@@ -202,6 +216,21 @@ In short; the reasons and the measurements are in [docs/findings.md](docs/findin
   to title memory (from fxceless and Geckomacabre, on by default here).
 - **Frame record and replay** with per-pass times and shader variants compared
   turn by turn ([docs/replay.md](docs/replay.md)).
+
+## Contributing
+
+Small fixes, measurements on other GPUs and bug reports are all useful.
+
+- Read [docs/architecture.md](docs/architecture.md) for the crate layout and
+  [docs/findings.md](docs/findings.md) for what was measured and what was not worth it.
+- **Never commit game files, code, assets, shaders or screenshots of them.** Read
+  [docs/asset-policy.md](docs/asset-policy.md) first; run `cargo xtask install-hooks`
+  so `cargo xtask policy` checks every commit.
+- Format with `cargo fmt` and build with `cargo build --locked` before opening a PR.
+- Say how you tested a change (GPU, driver, scene, frame-time before and after).
+  Mark anything you did not verify, and say if AI tools helped write it.
+- Bug reports: attach your GPU, driver version, RAM, the command line and the log;
+  no game files.
 
 ## Credits
 

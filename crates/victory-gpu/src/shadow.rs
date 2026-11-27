@@ -495,20 +495,30 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
-/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
-/// only writes them, as no shader is declared to write a window; if one were,
-/// its snapshot and compare would read through the bus, right but slow. In a
-/// captured frame the lists take 26 ms of the card instead of 29, the frame 32
-/// instead of 36; filling them costs the CPU what it did.
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 2,048,
+/// the default; `0`: none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's
+/// side, no copy to send and no list of changes, unlike [`window_card_most`].
+/// The CPU only writes them, as no shader is declared to write a window; if one
+/// were, its snapshot and compare would read through the bus, right but slow.
+/// In a captured frame the lists take 26 ms of the card instead of 29, the
+/// frame 32 instead of 36; filling them costs the CPU what it did.
+///
+/// Where they were the default was none, and each window took a
+/// `shared_buffer` of its size (4 MiB, with no cap: [`window_budget`] is unset
+/// by default) in the PC's memory shared with the card — the segment that stood
+/// at 107 % of its budget at the entry into the city (7,734 of 7,221 MB). A
+/// window of this kind is one resource in the card's memory that the CPU writes
+/// (`host.mapped_card_buffer`), so no byte of the shared segment per window; and
+/// where the card offers no such heap (`GPUUploadHeapSupported`, `host.rs`) or
+/// is past four fifths of its budget ([`window_mapped_for`]) the code is where
+/// it was, in `shared_buffer`: no loss, no gain.
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2048) << 20
     })
 }
 
@@ -1310,18 +1320,31 @@ fn snapshots_kept() -> usize {
     *MOST.get_or_init(|| std::env::var("VICTORY_SNAPSHOT_POOL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024))
 }
 
+/// The bytes of snapshots kept in all (`VICTORY_SNAPSHOT_KEEP_MB`, in MiB;
+/// 512 if not given).
+///
+/// The pool keeps the largest buffers up to this size, on top of
+/// [`snapshots_kept`]'s count; a smaller PC's preset keeps a quarter of it.
+fn snapshot_kept_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SNAPSHOT_KEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512);
+        (mb as usize) << 20
+    })
+}
+
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// the largest, and of those the largest one and the next ones up to
+/// [`snapshot_kept_bytes`] bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let kept_bytes = snapshot_kept_bytes();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if kept > 0 && total > kept_bytes {
             break;
         }
         kept += 1;

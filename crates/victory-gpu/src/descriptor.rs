@@ -212,6 +212,10 @@ pub(crate) struct SyncedHeaps(Option<u64>);
 pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     if !sync_aside() {
         sync_heaps();
+        // No thread of the heaps' rounds: the slots that waited are made here.
+        if waiting_aside() {
+            make_waiting();
+        }
         return SyncedHeaps(None);
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -254,12 +258,22 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
                 let _ = std::panic::catch_unwind(sync_heaps);
+                // The slots that waited for a texture's host copy: the
+                // submitting thread no longer waits for them after the round.
+                if waiting_aside() {
+                    make_waiting();
+                }
             }
         });
         THREAD.store(made.is_ok(), std::sync::atomic::Ordering::Release);
     });
     if !THREAD.load(std::sync::atomic::Ordering::Acquire) {
         sync_heaps();
+        // No thread of the heaps' rounds exists: the slots that waited are
+        // made here, as the submitting thread used to do after the round.
+        if waiting_aside() {
+            make_waiting();
+        }
         return SyncedHeaps(None);
     }
     let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1418,9 +1432,24 @@ fn wait_for(resource: usize, handle: u64) {
     }
 }
 
+/// Whether [`make_waiting`] is done beside the round that made the slots wait
+/// rather than by the thread that submits (`VICTORY_HEAP_WAITING_ASIDE=1`;
+/// off by default).
+///
+/// A bet, not a measurement: `make_waiting` only empties `MADE_LATE` and takes
+/// entries of `WAITING`, under the same locks and with the same deadline as
+/// [`sync_heaps`]. Whoever runs the round runs it: the heaps' thread after its
+/// round, or [`begin_sync_heaps`] itself where there is no such thread.
+#[cfg(windows)]
+pub(crate) fn waiting_aside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WAITING_ASIDE").is_some_and(|v| v == "1"))
+}
+
 /// Makes the host slots that waited for a texture's host copy, for the
 /// textures made since the last call. Called before a submission runs, by
-/// the thread that submits: a slot is read when a list runs.
+/// the thread that submits or, with `VICTORY_HEAP_WAITING_ASIDE=1`, at the
+/// end of the heaps' round: a slot is read when a list runs.
 #[cfg(windows)]
 pub(crate) fn make_waiting() {
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));

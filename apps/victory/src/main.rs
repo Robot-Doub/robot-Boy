@@ -27,6 +27,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Fill the switch defaults of a named preset (`modest`, `modest16`,
+    /// `modest16-lean`, `modest32`; see docs/modest.md). Variables you set
+    /// yourself win.
+    #[arg(long, global = true, value_name = "NAME")]
+    preset: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -187,6 +192,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
+    victory_core::preset::apply(cli.preset.as_deref());
     match cli.command {
         Command::Inspect {
             file,

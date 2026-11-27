@@ -35,6 +35,11 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+/// The same while the PC's memory shared with the card is tight
+/// ([`crate::host::non_local_tight`]): two blocks, 128 MiB, enough for the
+/// frame in hand, where eight would hold half a gigabyte of the segment that
+/// stood at 107 % of its budget when it killed a list (7,734 of 7,221 MB).
+const STAGING_KEPT_TIGHT: usize = 2;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -42,6 +47,15 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    // The staging blocks are the PC's memory shared with the card, the segment
+    // none of these rules looked at: [`STAGING_KEPT_TIGHT`] while it is tight,
+    // the pool's own [`STAGING_KEPT`] once it has room again. Nothing is freed
+    // by force: a block goes only when its pieces have rested and it is past
+    // the most, and more are kept again as the segment empties.
+    let staging_most = if crate::host::non_local_tight() { STAGING_KEPT_TIGHT } else { STAGING_KEPT };
+    if let Ok(mut pool) = STAGING.try_lock() {
+        pool.most = staging_most;
+    }
     if !crate::residency::on() {
         SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
         return;
@@ -200,7 +214,9 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
-    /// The empty blocks it was last told to keep, and the most it keeps.
+    /// The empty blocks it was last told to keep, and the most it keeps (for
+    /// the staging pool, [`STAGING_KEPT`] or [`STAGING_KEPT_TIGHT`], as
+    /// [`room`] last found the shared segment).
     spare: usize,
     most: usize,
     /// No new block is asked for before this time after one was refused
