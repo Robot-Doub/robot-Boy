@@ -246,6 +246,35 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
+    // The keyboard and mouse as the player's input (VICTORY_KBM_LISTEN=1).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::input_sites::apply_asked(image.base(), size) };
+    }
+    // A Mouse & Keyboard tab in the title's settings menu (VICTORY_KBM_TAB=1).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::settings_tab::apply_asked(image.base(), size) };
+    }
+    // Native keys in the binding sets as the title makes them
+    // (VICTORY_KBM_LISTEN=1), by the table of `controles.toml`.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        victory_loader::TITLE_BASE.store(image.base(), std::sync::atomic::Ordering::Release);
+        let (editor, after) = victory_hle::native_keys();
+        victory_loader::binding_sites::set_editor(editor, after);
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::binding_sites::apply_asked(image.base(), size) };
+        // The native mouse (with the native keys, unless VICTORY_MOUSE_NATIVE=0).
+        victory_loader::mouse_sites::set_axes(victory_hle::native_mouse());
+        // SAFETY: as above.
+        unsafe { victory_loader::mouse_sites::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

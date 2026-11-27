@@ -1,6 +1,7 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
+//! stand-in gamepad (the table of [`controls`], `controles.toml`, which the
+//! settings page of [`page`] changes while the title runs). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
@@ -31,6 +32,7 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 /// Input kinds (bits) our devices have.
 const KEYBOARD_KIND: u32 = 0x10;
 const GAMEPAD_KIND: u32 = 0x4_0000;
+const MOUSE_KIND: u32 = 0x20;
 /// Device status of a connected device: connected, input enabled.
 const STATUS_CONNECTED: u32 = 0x3;
 const ASYNC_ENUMERATION: u32 = 1;
@@ -55,30 +57,12 @@ const RIGHT_STICK: u32 = 0x2000;
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
-const DEVICES: usize = PADS + 2;
+const MOUSE: usize = PADS + 2;
+const DEVICES: usize = PADS + 3;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
-
-/// The keyboard's stand-in gamepad (virtual key, button); README lists it.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
-];
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -105,6 +89,23 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// `GameInputMouseState`: buttons, then positions and wheels summed since the
+/// mouse came (GameInput's mouse is relative: a title takes the difference
+/// between two readings). Buttons: left 0x1, right 0x2, middle 0x4, the
+/// fourth 0x8, the fifth 0x10.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MouseState {
+    buttons: u32,
+    _pad: u32,
+    position_x: i64,
+    position_y: i64,
+    wheel_x: i64,
+    wheel_y: i64,
+}
+
+const _: () = assert!(size_of::<MouseState>() == 40);
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -113,28 +114,21 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The mouse, `None` while there is none to show.
+    fn mouse(&mut self) -> Option<MouseState> {
+        None
+    }
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
-    }
+/// Mouse buttons (GameInput's bits) as the virtual keys the table names.
+const MOUSE_KEYS: [(u32, u32); 5] = [(0x1, 0x01), (0x2, 0x02), (0x4, 0x04), (0x8, 0x05), (0x10, 0x06)];
+
+/// The stand-in pad the keys held and the mouse's buttons make, by the
+/// table ([`controls::pad`]).
+fn fallback(keys: &[KeyState], mouse_buttons: u32) -> PadState {
+    let mut held: Vec<u32> = keys.iter().map(|k| u32::from(k.virtual_key)).collect();
+    held.extend(MOUSE_KEYS.iter().filter(|(bit, _)| mouse_buttons & bit != 0).map(|(_, key)| *key));
+    controls::pad(&held)
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -152,6 +146,37 @@ fn merged(a: PadState, b: PadState) -> PadState {
     }
 }
 
+/// Whether the keys drive the stand-in pad (on by default;
+/// `VICTORY_KEYBOARD_PAD=0`: the keyboard is only a keyboard, its keys the
+/// title's own (`VICTORY_KBM_LISTEN=1`); the stand-in pad stays there, fed
+/// by the mouse only).
+fn keyboard_pad() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_KEYBOARD_PAD").is_none_or(|v| v != "0"));
+    *ON
+}
+
+/// `VICTORY_INPUT_PROBE=1`: each kind of reading the title asks for and each
+/// reading method it calls, logged the first time only, so what it would read
+/// from a keyboard or a mouse is known without a disassembler.
+fn probe(what: &'static str, value: u32) {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_INPUT_PROBE").is_some_and(|v| v == "1"));
+    static SEEN: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
+    if !*ON {
+        return;
+    }
+    let mut seen = lock(&SEEN);
+    if !seen.contains(&(what, value)) {
+        seen.push((what, value));
+        // Who asked: return addresses on the caller's stack (the title's
+        // image is mapped as a DLL; subtract its logged base for an RVA).
+        let mut frames = [std::ptr::null_mut::<c_void>(); 12];
+        // SAFETY: writes at most `frames.len()` pointers into `frames`.
+        let n = unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+        } as usize;
+        let stack: Vec<String> = frames[..n].iter().map(|f| format!("{:#x}", *f as usize)).collect();
+        tracing::info!(what, value = format_args!("{value:#x}"), stack = %stack.join(" "), "input probe: the title asked");    }
+}
 /// Whether the title sees one pad that is always there, fed by the keyboard
 /// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
 /// pad as a device of its own, and the stand-in only while there is none).
@@ -212,6 +237,8 @@ const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
 fn kind(index: usize) -> u32 {
     if index == KEYBOARD {
         KEYBOARD_KIND
+    } else if index == MOUSE {
+        MOUSE_KIND
     } else {
         GAMEPAD_KIND
     }
@@ -249,6 +276,7 @@ impl Device {
 enum Value {
     Pad(PadState),
     Keys(Vec<KeyState>),
+    Mouse(MouseState),
 }
 
 #[repr(C)]
@@ -266,6 +294,7 @@ impl Reading {
         match self.value {
             Value::Pad(_) => GAMEPAD_KIND,
             Value::Keys(_) => KEYBOARD_KIND,
+            Value::Mouse(_) => MOUSE_KIND,
         }
     }
 }
@@ -351,6 +380,55 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// The mouse as the stand-in pad's right stick ([`mouse_stick`]): the
+    /// last reading and the stick, eased.
+    aim: Aim,
+}
+
+/// The mouse on the stand-in pad: moves turn the right stick (its buttons
+/// are keys of the table, [`fallback`]). The stick is eased over a few
+/// polls, since a mouse reports in bursts.
+#[derive(Default)]
+struct Aim {
+    last: Option<MouseState>,
+    x: f32,
+    y: f32,
+}
+
+/// The stick's deflection per mouse count in one poll: `VICTORY_MOUSE_STICK`,
+/// else `sensibilite` in `controles.toml` as it is now (0.08 by default; 0
+/// turns the mouse off on the stand-in pad).
+fn mouse_stick() -> f32 {
+    static GAIN: std::sync::LazyLock<Option<f32>> =
+        std::sync::LazyLock::new(|| std::env::var("VICTORY_MOUSE_STICK").ok().and_then(|v| v.parse().ok()));
+    GAIN.unwrap_or_else(|| controls::get().mouse_gain)
+}
+
+impl Aim {
+    /// The pad the mouse makes now, from its new reading.
+    fn pad(&mut self, mouse: Option<MouseState>) -> PadState {
+        let gain = mouse_stick();
+        let Some(now) = mouse.filter(|_| gain > 0.0) else {
+            *self = Aim::default();
+            return PadState::default();
+        };
+        let (dx, dy) = self.last.map_or((0, 0), |last| (now.position_x - last.position_x, now.position_y - last.position_y));
+        self.last = Some(now);
+        // Past the title's dead zone (about a quarter of the stick) from
+        // the first count, then in proportion. Screen down is positive for
+        // the mouse, stick up positive.
+        let stick = |d: i64| if d == 0 { 0.0 } else { (d.signum() as f32) * (0.3 + 0.7 * (d.abs() as f32 * gain).min(1.0)) };
+        let invert = if controls::get().invert_y { -1 } else { 1 };
+        let (target_x, target_y) = (stick(dx), stick(-dy * invert));
+        self.x = self.x * 0.4 + target_x * 0.6;
+        self.y = self.y * 0.4 + target_y * 0.6;
+        let small = |v: f32| if v.abs() < 0.1 { 0.0 } else { v };
+        PadState {
+            right_x: small(self.x),
+            right_y: small(self.y),
+            ..PadState::default()
+        }
+    }
 }
 
 pub struct Hub {
@@ -398,6 +476,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                aim: Aim::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -430,12 +509,37 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let (mut pads, mut keys, mut mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.mouse())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        // The settings page's keys, while it is shown; the mouse on the
+        // title's pause menu.
+        #[cfg(windows)]
+        {
+            page::filter(&mut keys, &mut pads, &mut mouse);
+            let shown = page::SHOWN.load(Ordering::Relaxed);
+            let in_menu = !shown && page::camera_active() != Some(true);
+            menus::filter(in_menu, page::pointer(), &mut mouse);
+            if native_mouse() {
+                // The movement for the title's device; the buttons as keys.
+                if let Some(m) = mouse.filter(|_| !shown) {
+                    NATIVE_X.store(m.position_x, Ordering::Release);
+                    NATIVE_Y.store(m.position_y, Ordering::Release);
+                    NATIVE_HELD.store(true, Ordering::Release);
+                    for &(bit, vk) in &MOUSE_KEYS {
+                        if m.buttons & bit != 0 && !keys.iter().any(|k| u32::from(k.virtual_key) == vk) {
+                            keys.push(KeyState { virtual_key: vk as u8, ..Default::default() });
+                        }
+                    }
+                } else {
+                    NATIVE_HELD.store(false, Ordering::Release);
+                }
+            }
+        }
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
         self.deliver(events);
     }
 
@@ -481,11 +585,19 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Option<MouseState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
+        // The mouse is on the stand-in pad unless it is the title's own
+        // ([`native_mouse`]); `VICTORY_KEYBOARD_PAD=0` takes the keys off it.
+        let pad_mouse = mouse.filter(|_| !native_mouse());
+        let aim = self.aim.pad(pad_mouse);
+        let mut stand_in = fallback(if keyboard_pad() { &keys } else { &[] }, pad_mouse.map_or(0, |m| m.buttons));
+        stand_in.buttons |= SYNTHETIC.load(Ordering::Relaxed);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(merged(stand_in, aim), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +606,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(merged(stand_in, aim)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -628,6 +740,7 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    probe("current reading, kind", kind);
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
@@ -666,6 +779,7 @@ fn relative(
     out: Out,
     forward: bool,
 ) -> HRESULT {
+    probe(if forward { "next reading, kind" } else { "previous reading, kind" }, kind);
     if reference.is_null() {
         return fail(out, E_INVALIDARG);
     }
@@ -759,6 +873,7 @@ extern "system" fn register_reading(
     _callback: *const c_void,
     out: *mut u64,
 ) -> HRESULT {
+    probe("reading callback, kind", _kind);
     tracing::warn!("input reading callbacks are never called");
     token(out)
 }
@@ -780,6 +895,7 @@ extern "system" fn register_device(
     let Some(callback) = callback else {
         return E_INVALIDARG;
     };
+    probe("device callback, kind", kind);
     let hub = hub(this);
     let registration = Registration {
         token: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
@@ -1044,10 +1160,19 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
 extern "system" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
-        Value::Pad(_) => 0,
+        Value::Pad(_) | Value::Mouse(_) => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
+    probe("reading method, slot", 0x78);
+    #[cfg(windows)]
+    listeners::dump_once();
+    #[cfg(windows)]
+    listeners::bind_once();
+    #[cfg(windows)]
+    listeners::watch();
+    #[cfg(windows)]
+    listeners::snapshot();
     let Value::Keys(keys) = &reading(this).value else {
         return 0;
     };
@@ -1060,6 +1185,7 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     n as u32
 }
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
+    probe("reading method, slot", 0xb0);
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
@@ -1069,8 +1195,988 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         _ => false,
     }
 }
-/// Kinds our devices do not have: no count, no state.
-extern "system" fn nothing(_: *const c_void) -> usize {
+extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+    probe("reading method, slot", 0x80);
+    match &reading(this).value {
+        Value::Mouse(state) if !out.is_null() => {
+            // SAFETY: checked non-null.
+            unsafe { out.write(*state) };
+            true
+        }
+        _ => false,
+    }
+}
+pub(crate) mod controls;
+#[cfg(windows)]
+mod menus;
+#[cfg(windows)]
+mod page;
+
+/// Pad buttons pressed for the title's menus by code of ours
+/// ([`menus`]), added to the stand-in pad.
+static SYNTHETIC: AtomicU32 = AtomicU32::new(0);
+
+/// The mouse is the title's own ([`victory_loader::mouse_sites`]): its
+/// movement goes to the title's keyboard and mouse device, its buttons are
+/// keys (virtual keys 0x01, 0x02, 0x04, 0x05, 0x06), none of it on the
+/// stand-in pad.
+fn native_mouse() -> bool {
+    victory_loader::mouse_sites::ON.load(Ordering::Acquire)
+}
+
+/// The mouse's place at the last poll, for the title's device
+/// ([`native_mouse_axes`]); `NATIVE_HELD` false while the mouse is not the
+/// title's (our page is shown, no mouse).
+static NATIVE_X: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static NATIVE_Y: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static NATIVE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The native mouse's value per count at gain 1 (`VICTORY_MOUSE_NATIVE_SCALE`,
+/// 0.25 by default: at the default gain 0.08, 50 counts in a frame make 1);
+/// `VICTORY_MOUSE_NATIVE_FLIP_Y=1` turns down into up.
+fn native_scale() -> (f32, f32) {
+    static SCALE: std::sync::LazyLock<(f32, f32)> = std::sync::LazyLock::new(|| {
+        let scale = std::env::var("VICTORY_MOUSE_NATIVE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.25);
+        let flip = if std::env::var_os("VICTORY_MOUSE_NATIVE_FLIP_Y").is_some_and(|v| v == "1") { -1.0 } else { 1.0 };
+        (scale, flip)
+    });
+    *SCALE
+}
+
+/// On the title's thread, each frame, from its keyboard and mouse device:
+/// the mouse's movement since the last frame, across (right positive) and
+/// down (screen down positive, unless the page's inverted look says
+/// otherwise), as `f32` bits, across low.
+pub extern "system" fn native_mouse_axes() -> u64 {
+    static TAKEN: std::sync::Mutex<Option<(i64, i64)>> = std::sync::Mutex::new(None);
+    let mut taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !NATIVE_HELD.load(Ordering::Acquire) {
+        *taken = None;
+        return 0;
+    }
+    let now = (NATIVE_X.load(Ordering::Acquire), NATIVE_Y.load(Ordering::Acquire));
+    let (dx, dy) = taken.map_or((0, 0), |(x, y)| (now.0 - x, now.1 - y));
+    *taken = Some(now);
+    let (scale, flip) = native_scale();
+    let gain = mouse_stick() * scale;
+    let invert = if controls::get().invert_y { -1.0 } else { 1.0 };
+    let (x, y) = (dx as f32 * gain, dy as f32 * gain * invert * flip);
+    if dx != 0 || dy != 0 {
+        NATIVE_MOVED.store(self::now(), Ordering::Relaxed);
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let said = SAID.fetch_add(1, Ordering::Relaxed);
+        if said < 40 || said.is_multiple_of(50) {
+            tracing::info!(said, dx, dy, x, y, "native mouse: movement given to the title");
+        }
+    }
+    u64::from(x.to_bits()) | (u64::from(y.to_bits()) << 32)
+}
+
+/// When [`native_mouse_axes`] last gave a movement (`now()`), for the
+/// input probe's watch.
+static NATIVE_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The editor of the title's binding sets' lists: the native keys
+/// (`victory_loader::binding_sites`).
+#[cfg(windows)]
+pub fn native_keys_editor() -> (victory_loader::binding_sites::Editor, victory_loader::binding_sites::After) {
+    (listeners::edit_list, listeners::made_with_keys)
+}
+
+/// `VICTORY_INPUT_PROBE=1`, once, at the title's first read of the keys: the
+/// listeners of the title's input manager's processed events, read out of
+/// its memory (game_scarlett_master.exe 1.0.2.1 only: the list's place is
+/// that build's). Each one is a node `{context, function, next}`; their
+/// functions are where sources become actions. Reads go through
+/// `ReadProcessMemory`, so a wrong address is a failed read, not a fault.
+#[cfg(windows)]
+mod listeners {
+    use std::ffi::c_void;
+
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// The list's head, an image offset: the input manager (+0xab77b90)
+    /// plus 0xd8, read by +0x41cbda0.
+    const LIST: usize = 0xab77c68;
+    /// The keyboard update's read of the keys, an image offset: the return
+    /// address that tells the title's image.
+    const KEYS_READ: usize = 0x43a1dd8;
+
+    fn read(at: usize) -> Option<usize> {
+        let mut value = 0usize;
+        let mut got = 0usize;
+        // SAFETY: reads our own process into `value`; a bad address fails.
+        let ok = unsafe {
+            ReadProcessMemory(GetCurrentProcess(), at as *const c_void, (&raw mut value).cast(), 8, &mut got)
+        };
+        (ok != 0 && got == 8).then_some(value)
+    }
+
+    /// The image a code address lies in: its allocation's base.
+    fn image_of(at: usize) -> Option<usize> {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: plain query into `info`.
+        let n = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        (n != 0).then_some(info.AllocationBase as usize)
+    }
+
+    /// The manager's handles of its commands (+0xab7a320: u16 handle, u8
+    /// generation, a byte, by command number), its commands (pointer at
+    /// +0xab77bd8, 0x160 bytes each) and the generation they must carry
+    /// (+0xab7a315), as +0x501bdd0 checks them.
+    const HANDLES: usize = 0xab7a320;
+    const COMMANDS: usize = 0xab77bd8;
+    const GENERATION: usize = 0xab7a315;
+    /// Commands looked at, by number in the name table (+0x6191240).
+    const LOOKED_AT: [(u32, &str); 17] = [
+        (6, "LOOK_LR"), (7, "LOOK_UD"), (48, "SPRINT"), (49, "JUMP"), (50, "ENTER"), (51, "ATTACK"), (52, "AIM"),
+        (65, "MOVE_LR"), (66, "MOVE_UD"), (71, "DUCK"), (89, "RELOAD"), (165, "VEH_ACCELERATE"),
+        (380, "FRONTEND_DOWN"), (381, "FRONTEND_UP"), (394, "FRONTEND_PAUSE"), (396, "FRONTEND_ACCEPT"), (397, "FRONTEND_CANCEL"),
+    ];
+
+    fn read32(at: usize) -> Option<u32> {
+        read(at & !7).map(|v| (v >> ((at & 7) * 8)) as u32).filter(|_| at & 7 <= 4)
+    }
+
+    fn read8(at: usize) -> Option<u8> {
+        read(at & !7).map(|v| (v >> ((at & 7) * 8)) as u8)
+    }
+
+    /// Each looked-at command's sets of bindings: set `{+0x41 on, +0x10 ->
+    /// {+4 count, +8 -> entries of 12 bytes: source, second source (0xf000:
+    /// none), a parameter}}`.
+    fn bindings(base: usize) {
+        let (Some(commands), Some(generation)) = (read(base + COMMANDS), read8(base + GENERATION)) else {
+            tracing::warn!("input probe: the manager's commands not readable");
+            return;
+        };
+        for (number, name) in LOOKED_AT {
+            let slot = base + HANDLES + number as usize * 4;
+            let (Some(word), Some(carried)) = (read32(slot), read8(slot + 2)) else { continue };
+            let handle = (word & 0xffff) as usize;
+            if handle == 0 || carried == 0 || carried != generation {
+                tracing::info!(name, number, handle, carried, generation, "input probe: command without a live handle");
+                continue;
+            }
+            let command = commands + handle * 0x160;
+            let (Some(sets), Some(list)) = (read32(command + 4), read(command + 8)) else { continue };
+            let mut text = String::new();
+            for s in 0..sets.min(8) as usize {
+                let Some(set) = read(list + s * 8) else { break };
+                let on = read8(set + 0x41).unwrap_or(0xff);
+                let inner = read(set + 0x10).unwrap_or(0);
+                let n = read32(inner + 4).unwrap_or(0);
+                let entries = read(inner + 8).unwrap_or(0);
+                let vt = read(set).unwrap_or(0);
+                let state = read32(set + 0x1c).unwrap_or(0xffff_ffff);
+                let subs = read32(set + 0x2c).unwrap_or(0xffff_ffff);
+                let sub0 = read(set + 0x30).and_then(read).unwrap_or(0);
+                let sub0_vt = if sub0 != 0 { read(sub0).unwrap_or(0) } else { 0 };
+                let rv = |a: usize| if a >= base && a < base + 0x1000_0000 { format!("+{:#x}", a - base) } else { format!("{a:#x}") };
+                text.push_str(&format!(" | set {s} table={} state={state} subs={subs} sub0_table={} on={on} n={n}:", rv(vt), rv(sub0_vt)));
+                for e in 0..n.min(12) as usize {
+                    let at = entries + e * 12;
+                    let (a, b, c) = (read32(at).unwrap_or(0), read32(at + 4).unwrap_or(0), read32(at + 8).unwrap_or(0));
+                    text.push_str(&format!(" {a:#x}/{b:#x}/{c:#x}"));
+                }
+            }
+            tracing::info!(name, number, handle, sets, bindings = %text, "input probe: command");
+        }
+    }
+
+    fn write(at: usize, bytes: &[u8]) -> bool {
+        let mut done = 0usize;
+        // SAFETY: writes our own process; a bad address fails.
+        let ok = unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(
+                GetCurrentProcess(),
+                at as *const c_void,
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                &mut done,
+            )
+        };
+        ok != 0 && done == bytes.len()
+    }
+
+    /// The title's image, from the keys' read on the caller's stack.
+    fn image() -> Option<usize> {
+        let mut frames = [std::ptr::null_mut::<c_void>(); 8];
+        // SAFETY: writes at most `frames.len()` pointers.
+        let n = unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+        } as usize;
+        frames[..n].iter().filter_map(|f| image_of(*f as usize)).find(|b| frames[..n].iter().any(|f| (*f as usize).wrapping_sub(*b) == KEYS_READ))
+    }
+
+    /// Commands in the name table (+0x6191240), and the table: a joaat hash
+    /// of each command's name (`INPUT_JUMP`...) by number.
+    const COMMAND_COUNT: u32 = 0x35a;
+    const NAMES: usize = 0x6191240;
+    /// The general kind of set (+0x1414053d0/+0x141405630 make it).
+    const GENERAL_SET: usize = 0x65b4c80;
+    /// The set's own resizes, as its maker calls them: its states
+    /// (+0x48: capacity, count, data, then room for one), and its
+    /// per-entry devices (+0x28: capacity, count, data; new ones 0xf000ff).
+    const STATES_RESERVE: usize = 0x575af60;
+    const DEVICES_RESIZE: usize = 0x1405720;
+
+    /// The title's allocator, +0x4d9c140 (alignment, size): what it frees
+    /// must come from it (+0x40003ab0 traps on anything else).
+    const ALLOCATE: usize = 0x4d9c140;
+
+    /// A zeroed block of the title's of `size` bytes. Called on the title's
+    /// thread (its allocator is per thread).
+    fn allocate(base: usize, size: usize) -> Option<usize> {
+        // SAFETY: the title's allocation function, at its build's offset
+        // (`image()` found this build's code there), on one of its threads.
+        let f = unsafe { std::mem::transmute::<usize, extern "system" fn(u64, u64) -> usize>(base + ALLOCATE) };
+        let at = f(16, size as u64);
+        (at != 0 && write(at, &vec![0u8; size])).then_some(at)
+    }
+    /// The sets' per-entry devices (+0x28) stay at the list's old count
+    /// (`VICTORY_KBM_KEEP_DEVICES=0`: they grow with it). +0x1441c2690
+    /// records an entry's device only below that count, so the added key's
+    /// presses leave the pad's device in place: run bind10 (devices not
+    /// grown) had G working, runs with them grown had it ignored.
+    /// Run natif8: grown (keyboard and mouse as the pad's device), a set
+    /// kept Enter's event and value at entry 2 and went off (state 7), yet
+    /// the command's values (+0xd0, grown to 3) stayed empty and the profile
+    /// screen did not move. Kept at the pad's count, with our entries first
+    /// ([`keys_first`]).
+    fn keep_devices() -> bool {
+        std::env::var_os("VICTORY_KBM_KEEP_DEVICES").is_none_or(|v| v != "0")
+    }
+
+    /// Our entries before the title's (keyboard and mouse as the pad's
+    /// device, `victory_loader::binding_sites::AS_PAD`): a set keeps the
+    /// event and value of its first entries only (as many as the pad's), so
+    /// a key or the mouse there is kept as the pad's input would be, its
+    /// value whole (run natif7: past them, Z and S both gave MOVE_UD 1.0).
+    fn keys_first() -> bool {
+        victory_loader::binding_sites::AS_PAD.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Grows one set's per-entry arrays from `count` to `count + 1` with its
+    /// own functions (as its maker +0x141405630 calls them); the new state
+    /// is a copy of the state of entry `like` (its mode).
+    fn grow_set(base: usize, set: usize, count: u32, like: usize) -> Result<(), &'static str> {
+        let state = read(read(set + 0x50).ok_or("no state data")? + like * 8).ok_or("state unreadable")?;
+        // SAFETY: the title's own functions at this build's offsets
+        // (`image()` found its code), on its thread, with the set they were
+        // made for.
+        let (reserve, resize) = unsafe {
+            (
+                std::mem::transmute::<usize, extern "system" fn(usize, u32)>(base + STATES_RESERVE),
+                std::mem::transmute::<usize, extern "system" fn(usize, u32)>(base + DEVICES_RESIZE),
+            )
+        };
+        reserve(set + 0x48, count + 1);
+        let state_data = read(set + 0x50).ok_or("no state data")?;
+        if !(write(state_data + count as usize * 8, &state.to_le_bytes()) && write(set + 0x4c, &(count + 1).to_le_bytes())) {
+            return Err("states not written");
+        }
+        // Per-entry devices grow with the list only where they matched it.
+        if keep_devices() || read32(set + 0x2c) != Some(count) {
+            return Ok(());
+        }
+        resize(set, count + 1);
+        if read32(set + 0x2c) != Some(count + 1) {
+            return Err("devices not grown");
+        }
+        Ok(())
+    }
+
+    /// The other kinds of set seen: they keep no per-entry states, only
+    /// per-entry devices (+0x28, grown by +0x141405720), made at one
+    /// (+0x14575aec0, kind +0x65b4f20) or at a count of the owner's
+    /// (+0x141405930, kind +0x65b4e00).
+    const DEVICE_ONLY_SETS: [usize; 2] = [0x65b4e00, 0x65b4f20];
+
+    /// One set gets `key` beside `pad` in a list of its own (a copy of its
+    /// list's 0x20 bytes with the new count and entries): the list is
+    /// shared by every set of the pad source, and every set grows its
+    /// per-entry arrays to the new count first, with its own functions.
+    fn bind_set(base: usize, set: usize, pad: u32, key: u32, second: Option<u32>) -> Result<(), String> {
+        let kind = read(set).ok_or("set unreadable")?.wrapping_sub(base);
+        let inner = read(set + 0x10).ok_or("no list")?;
+        let (count, entries) = (read32(inner + 4).ok_or("no count")?, read(inner + 8).ok_or("no entries")?);
+        if count == 0 || count > 16 {
+            return Err("odd count".into());
+        }
+        let n = count as usize;
+        let mut bytes = vec![0u8; n * 12];
+        for k in 0..n * 3 {
+            bytes[k * 4..k * 4 + 4].copy_from_slice(&read32(entries + k * 4).ok_or("entries unreadable")?.to_le_bytes());
+        }
+        let source = |e: usize| u32::from_le_bytes(bytes[e * 12..e * 12 + 4].try_into().unwrap_or_default());
+        let Some(like) = (0..n).find(|&e| source(e) == pad) else {
+            return Err("pad source not there".into());
+        };
+        if (0..n).any(|e| source(e) == key) {
+            return Err("already bound".into());
+        }
+        if kind == GENERAL_SET {
+            // The title makes sets of two entries with one device: only
+            // the states must match the list.
+            if read32(set + 0x4c) != Some(count) {
+                return Err("states differ from the list".into());
+            }
+            grow_set(base, set, count, like).map_err(String::from)?;
+        } else if DEVICE_ONLY_SETS.contains(&kind) {
+            let devices = read32(set + 0x2c).ok_or("no devices")?;
+            if devices < count + 1 && !keep_devices() {
+                // SAFETY: the title's own function at this build's offset,
+                // on its thread, with a set it was made for (both makers
+                // call it).
+                let resize = unsafe { std::mem::transmute::<usize, extern "system" fn(usize, u32)>(base + DEVICES_RESIZE) };
+                resize(set, count + 1);
+                if read32(set + 0x2c) != Some(count + 1) {
+                    return Err("devices not grown".into());
+                }
+            }
+        } else {
+            return Err(format!("unknown kind +{kind:#x}"));
+        }
+        let flags = u32::from_le_bytes(bytes[like * 12 + 8..like * 12 + 12].try_into().unwrap_or_default()) & 0xff;
+        bytes.extend(key.to_le_bytes());
+        bytes.extend(second.unwrap_or(0xf000).to_le_bytes());
+        bytes.extend(flags.to_le_bytes());
+        let header = (0..4).map(|k| read(inner + k * 8)).collect::<Option<Vec<usize>>>().ok_or("list unreadable")?;
+        let new_entries = allocate(base, (n + 1) * 12).ok_or("no memory")?;
+        let own = allocate(base, 0x20).ok_or("no memory")?;
+        let mut own_bytes: Vec<u8> = header.iter().flat_map(|w| w.to_le_bytes()).collect();
+        own_bytes[4..8].copy_from_slice(&(count + 1).to_le_bytes());
+        own_bytes[8..16].copy_from_slice(&new_entries.to_le_bytes());
+        if write(new_entries, &bytes) && write(own, &own_bytes) && write(set + 0x10, &own.to_le_bytes()) {
+            Ok(())
+        } else {
+            Err("not written".into())
+        }
+    }
+    /// The title's maker of binding sets passes each set's list of sources
+    /// here first (`victory_loader::binding_sites`, `VICTORY_KBM_LISTEN=1`):
+    /// a list holding a pad input of the table ([`super::controls::bindings`])
+    /// comes back as a list of its own (the title's allocator) with that
+    /// input's key beside it, the same kind as the pad's entry. So the key is
+    /// among the set's sources before the set goes into service, and the
+    /// set listens to it like to the pad. Other lists come back as they are.
+    /// On the title's thread.
+    pub(crate) extern "system" fn edit_list(list: usize, _handle: usize) -> usize {
+        static EDITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = victory_loader::TITLE_BASE.load(std::sync::atomic::Ordering::Acquire);
+        if base == 0 {
+            return list;
+        }
+        let (Some(count), Some(entries)) = (read32(list + 4), read(list + 8)) else { return list };
+        if count == 0 || count > 16 {
+            return list;
+        }
+        let n = count as usize;
+        let mut sources = Vec::with_capacity(n);
+        for e in 0..n {
+            let at = entries + e * 12;
+            let (Some(a), Some(b), Some(kind)) = (read32(at), read32(at + 4), read32(at + 8)) else { return list };
+            sources.push((a, b, kind));
+        }
+        let mut added: Vec<(u32, u32, u32)> = Vec::new();
+        // The native mouse's axes beside the right stick's (looking, aiming).
+        if super::native_mouse() {
+            for (stick, axis) in [(0x3012, 0x2000), (0x3013, 0x2001)] {
+                if let Some(&(_, _, kind)) = sources.iter().find(|(a, _, _)| *a == stick)
+                    && !sources.iter().any(|(a, _, _)| *a == axis)
+                {
+                    added.push((axis, 0xf000, kind & 0xff));
+                }
+            }
+        }
+        for binding in super::controls::bindings() {
+            let Some(&(_, _, kind)) = sources.iter().find(|(a, _, _)| *a == binding.pad) else { continue };
+            if sources.iter().chain(&added).any(|(a, _, _)| *a == binding.key) {
+                continue;
+            }
+            // A pair's first source counts down, its second up
+            // (+0x1441c26d0); the vertical axes' up is the other way (run
+            // natif9: Z backed, S went forward, Q and D right), so their
+            // pair is given the other way round.
+            let (first, second) = match binding.second {
+                Some(plus) if matches!(binding.pad, 0x3011 | 0x3013) => (plus, binding.key),
+                Some(plus) => (binding.key, plus),
+                None => (binding.key, 0xf000),
+            };
+            added.push((first, second, kind & 0xff));
+        }
+        if added.is_empty() {
+            return list;
+        }
+        let total = n + added.len();
+        let mut bytes = Vec::with_capacity(total * 12);
+        let ordered: Vec<&(u32, u32, u32)> = if keys_first() { added.iter().chain(&sources).collect() } else { sources.iter().chain(&added).collect() };
+        for (a, b, kind) in ordered {
+            bytes.extend(a.to_le_bytes());
+            bytes.extend(b.to_le_bytes());
+            bytes.extend(kind.to_le_bytes());
+        }
+        let Some(header) = (0..4).map(|k| read(list + k * 8)).collect::<Option<Vec<usize>>>() else { return list };
+        let (Some(new_entries), Some(own)) = (allocate(base, total * 12), allocate(base, 0x20)) else { return list };
+        let mut own_bytes: Vec<u8> = header.iter().flat_map(|w| w.to_le_bytes()).collect();
+        own_bytes[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        own_bytes[8..16].copy_from_slice(&new_entries.to_le_bytes());
+        if !(write(new_entries, &bytes) && write(own, &own_bytes)) {
+            return list;
+        }
+        let edited = EDITED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if edited <= 8 || edited.is_multiple_of(100) {
+            let pads: Vec<String> = sources.iter().map(|(a, _, _)| format!("{a:#x}")).collect();
+            let keys: Vec<String> = added.iter().map(|(a, b, _)| if *b == 0xf000 { format!("{a:#x}") } else { format!("{a:#x}+{b:#x}") }).collect();
+            tracing::info!(edited, pads = %pads.join(" "), keys = %keys.join(" "), "native keys: a binding set made with keys beside its pad inputs");
+        }
+        own
+    }
+
+    /// A set made with a list of [`edit_list`]'s: its per-entry devices
+    /// (+0x2c, their count) back to the title's list's count, unless
+    /// `VICTORY_KBM_KEEP_DEVICES=0`. +0x1441c2690 records an entry's device
+    /// only below that count: a key's press then leaves the pad's device on
+    /// the set, and the title, which takes only its player's device, acts on
+    /// it (run bind10: G worked so, and not with the count grown).
+    pub(crate) extern "system" fn made_with_keys(set: usize, list: usize, _edited: usize) {
+        if !keep_devices() {
+            return;
+        }
+        let (Some(count), Some(devices)) = (read32(list + 4), read32(set + 0x2c)) else { return };
+        if devices > count {
+            write(set + 0x2c, &count.to_le_bytes());
+        }
+    }
+
+    /// Bindings added (`VICTORY_INPUT_PROBE=1`): a key beside a pad's
+    /// source, in every list of entries holding that source.
+    /// Pad sources (+0x6191240's names, GTA V's order): 0x3004 Y, 0x3005 B,
+    /// 0x3006 A, 0x3007 X (the last one inferred from that order). Keys are
+    /// the engine's codes (Windows virtual keys: 0x20 Space, 0xa0 left
+    /// Shift).
+    /// The keys bound beside the pad's sources: `controles.toml`
+    /// ([`super::controls`]).
+    fn added() -> Vec<super::controls::Binding> {
+        super::controls::bindings()
+    }
+
+    /// On the title's thread at its reads of the keys, every two seconds:
+    /// The keys of `controles.toml` in every list not bound yet (sets made later, at a world's
+    /// load, are covered by a later pass; a bound list is left alone).
+    pub(super) fn bind_once() {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // The native keys: with the keyboard heard (`VICTORY_KBM_LISTEN=1`)
+        // or the probe on.
+        let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+        if !on("VICTORY_KBM_LISTEN") && !on("VICTORY_INPUT_PROBE") {
+            return;
+        }
+        let now = super::now();
+        let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < 2_000_000 {
+            return;
+        }
+        LAST.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+        let Some(base) = image() else { return };
+        let (Some(commands), Some(generation)) = (read(base + COMMANDS), read8(base + GENERATION)) else { return };
+        // Every set of every command, by its list of entries.
+        let mut lists: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+        for number in 0..COMMAND_COUNT {
+            let slot = base + HANDLES + number as usize * 4;
+            let (Some(word), Some(carried)) = (read32(slot), read8(slot + 2)) else { continue };
+            let handle = (word & 0xffff) as usize;
+            if handle == 0 || carried != generation {
+                continue;
+            }
+            let command = base_command(commands, handle);
+            let (Some(sets), Some(list)) = (read32(command + 4), read(command + 8)) else { continue };
+            for s in 0..sets.min(8) as usize {
+                if let Some(set) = read(list + s * 8)
+                    && let Some(inner) = read(set + 0x10)
+                {
+                    lists.entry(inner).or_default().push(set);
+                }
+            }
+        }
+        for binding in added() {
+            let (pad, what, key, second) = (binding.pad, binding.what.as_str(), binding.key, binding.second);
+            let mut bound = 0;
+            let mut refused: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+            for sets in lists.values() {
+                for &set in sets {
+                    match bind_set(base, set, pad, key, second) {
+                        Ok(()) => bound += 1,
+                        Err(why) if why == "pad source not there" || why == "already bound" => {}
+                        Err(why) => *refused.entry(why).or_default() += 1,
+                    }
+                }
+            }
+            if bound > 0 || !refused.is_empty() {
+                tracing::info!(what, sets = bound, refused = ?refused, "input probe: keyboard binding added");
+            }
+            listen_like(base, pad, key, what);
+            if let Some(second) = second {
+                listen_like(base, pad, second, what);
+            }
+        }
+    }
+
+    /// The manager's map of the sources' states (+0xab77e80, the manager
+    /// +0x2f0): groups of 16 records of 0x78 bytes at +0x10, 0x790 each,
+    /// a control byte per record (top bit clear: used), the source at +0.
+    fn source_record(base: usize, source: u32) -> Option<usize> {
+        let map = base + 0xab77b90 + 0x2f0;
+        let (groups, data) = (read32(map)?, read(map + 8)?);
+        for g in 0..groups.min(4096) as usize {
+            let group = data + g * 0x790;
+            for k in 0..16 {
+                if read8(group + k).is_some_and(|c| c & 0x80 == 0) && read32(group + 0x10 + k * 0x78) == Some(source) {
+                    return Some(group + 0x10 + k * 0x78);
+                }
+            }
+        }
+        None
+    }
+
+    /// +0x1401d69d0 (record+8, list, set): appends a set to a source's list
+    /// of sets to wake (record +0x08, or +0x18 for the other kind of
+    /// command), as +0x1401d67c0 does for each source of a set it turns on.
+    const LISTEN: usize = 0x1d69d0;
+
+    /// Sets turned on before their list had `key` never listen to it:
+    /// every set in one of `pad`'s lists whose list now holds `key` goes
+    /// into the same list of `key`'s record (made at the key's first
+    /// press: before that, a later pass does it). On the title's thread.
+    fn listen_like(base: usize, pad: u32, key: u32, what: &str) {
+        let (Some(pad_record), Some(key_record)) = (source_record(base, pad), source_record(base, key)) else {
+            return;
+        };
+        // SAFETY: the title's own function at this build's offset, on its
+        // thread, with a record and a set of its own, as its caller does.
+        let listen = unsafe { std::mem::transmute::<usize, extern "system" fn(usize, usize, usize)>(base + LISTEN) };
+        let members = |list: usize| -> Vec<usize> {
+            let (Some(count), Some(data)) = (read32(list + 4), read(list + 8)) else { return Vec::new() };
+            (0..count.min(256) as usize).filter_map(|i| read(data + i * 8)).collect()
+        };
+        let holds_key = |set: usize| -> bool {
+            let Some(inner) = read(set + 0x10) else { return false };
+            let (Some(n), Some(entries)) = (read32(inner + 4), read(inner + 8)) else { return false };
+            (0..n.min(16) as usize).any(|e| read32(entries + e * 12) == Some(key))
+        };
+        let mut added = 0;
+        for offset in [0x08, 0x18] {
+            let present = members(key_record + offset);
+            for set in members(pad_record + offset) {
+                if present.contains(&set) {
+                    continue;
+                }
+                static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+                let first = SEEN.lock().is_ok_and(|mut seen| !seen.contains(&set) && {
+                    seen.push(set);
+                    true
+                });
+                if !holds_key(set) {
+                    if !first {
+                        continue;
+                    }
+                    // A set listening to the pad that no command's list led
+                    // to: say whose it is, then bind it as the others.
+                    let handle = read32(set + 0x18).unwrap_or(0) & 0xffff;
+                    let number = (0..COMMAND_COUNT as usize)
+                        .find(|n| read32(base + HANDLES + n * 4).is_some_and(|w| w & 0xffff == handle))
+                        .map_or(-1, |n| n as i64);
+                    let result = bind_set(base, set, pad, key, None);
+                    let inner = read(set + 0x10).unwrap_or(0);
+                    tracing::info!(
+                        what,
+                        list = offset,
+                        set = format_args!("{set:#x}"),
+                        kind = format_args!("+{:#x}", read(set).unwrap_or(0).wrapping_sub(base)),
+                        handle,
+                        command = number,
+                        state = read32(set + 0x1c).unwrap_or(0xffff_ffff),
+                        on = read8(set + 0x41).unwrap_or(0xff),
+                        entries = read32(inner + 4).unwrap_or(0),
+                        devices = read32(set + 0x2c).unwrap_or(0),
+                        result = ?result,
+                        "input probe: a set listening to the pad, not bound before"
+                    );
+                    if !holds_key(set) {
+                        continue;
+                    }
+                }
+                listen(key_record + 8, key_record + offset, set);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            tracing::info!(what, sets = added, "input probe: sets now listen to the key");
+        }
+    }
+    /// The input manager (+0xab77b90): the kinds of sources whose events it
+    /// drops (+0x26c0 count, +0x26d0 groups of 16 keys at +0x10, 0x50
+    /// each), and the sources that have a state (+0x2f0, the map at
+    /// +0xab77e80: +0 groups, +8 data, groups of 16 records of 0x78 at
+    /// +0x10, the source at the record's +0).
+    fn tables(base: usize) {
+        let manager = base + 0xab77b90;
+        let keys_of = |groups: u32, data: usize, stride: usize, step: usize| -> Vec<u32> {
+            let mut out = Vec::new();
+            for g in 0..groups.min(4096) as usize {
+                let group = data + g * stride;
+                for k in 0..16 {
+                    // A control byte with its top bit clear is a full slot.
+                    let Some(control) = read8(group + k) else { return out };
+                    if control & 0x80 == 0
+                        && let Some(key) = read32(group + 0x10 + k * step)
+                    {
+                        out.push(key);
+                    }
+                }
+            }
+            out
+        };
+        let dropped_groups = read32(manager + 0x26c0).unwrap_or(0);
+        let dropped_data = read(manager + 0x26d0).unwrap_or(0);
+        let dropped = if dropped_data != 0 { keys_of(dropped_groups, dropped_data, 0x50, 4) } else { Vec::new() };
+        tracing::info!(groups = dropped_groups, kinds = ?dropped.iter().map(|k| format!("{k:#x}")).collect::<Vec<_>>(), "input probe: kinds of sources the manager drops");
+        let map = manager + 0x2f0;
+        let groups = read32(map).unwrap_or(0);
+        let data = read(map + 8).unwrap_or(0);
+        let mut sources = if data != 0 { keys_of(groups, data, 0x790, 0x78) } else { Vec::new() };
+        sources.sort_unstable();
+        tracing::info!(groups, count = sources.len(), sources = ?sources.iter().map(|k| format!("{k:#x}")).collect::<Vec<_>>(), "input probe: sources with a state");
+    }
+    /// `VICTORY_INPUT_PROBE=1`, every 0.3 s while Z, Q, S, D are held or the
+    /// native mouse moves: the looking and moving commands' sets, entries,
+    /// per-entry states and values. F10 (or G, Enter) held adds
+    /// FRONTEND_ACCEPT's command bytes +0x28..+0x60, its first set's
+    /// entries' states, and the states of G (0x47) and the pad's A (0x3006)
+    /// in the manager's map.
+    pub(super) fn watch() {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if std::env::var_os("VICTORY_INPUT_PROBE").is_none_or(|v| v != "1") {
+            return;
+        }
+        // F10, G (0x47) or Enter (0x0d) held: G and Enter alone let a
+        // driver that presses one key at a time watch a press. Also Z, Q,
+        // S, D held, or the native mouse moved in the last 0.3 s: the
+        // looking and moving commands below.
+        // SAFETY: plain queries.
+        let held = |k: i32| unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(k) } < 0;
+        let now = super::now();
+        let moved = now.saturating_sub(super::NATIVE_MOVED.load(std::sync::atomic::Ordering::Relaxed)) < 300_000;
+        if !moved && ![0x79, 0x47, 0x0d, 0x5a, 0x51, 0x53, 0x44].into_iter().any(held) {
+            return;
+        }
+        if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::Relaxed)) < 300_000 {
+            return;
+        }
+        LAST.store(now, std::sync::atomic::Ordering::Relaxed);
+        let Some(base) = image() else { return };
+        let (Some(commands), Some(generation)) = (read(base + COMMANDS), read8(base + GENERATION)) else { return };
+        let hex = |at: usize, len: usize| -> String {
+            (0..len / 4).map(|k| read32(at + k * 4).map_or("?".into(), |v| format!("{v:08x}"))).collect::<Vec<_>>().join(" ")
+        };
+        // Each looked-at command in short: every set's state/on/entries/
+        // devices, its entries, per-entry devices and states; the command's
+        // value tail (+0x110 scale, +0x115 on) and flags (+0x158); and the
+        // player's controls (+0xab778d0): active device +0x3810, last
+        // event +0x3844, beside the last input (+0x9ab14c0).
+        for (number, name) in [(6usize, "LOOK_LR"), (7, "LOOK_UD"), (65, "MOVE_LR"), (66, "MOVE_UD")] {
+            let slot = base + HANDLES + number * 4;
+            let (Some(word), Some(carried)) = (read32(slot), read8(slot + 2)) else { continue };
+            let handle = (word & 0xffff) as usize;
+            if handle == 0 || carried != generation {
+                tracing::info!(name, "input probe: watch, command not live");
+                continue;
+            }
+            let command = base_command(commands, handle);
+            let count = read32(command + 4).unwrap_or(0).min(8) as usize;
+            let list = read(command + 8).unwrap_or(0);
+            let sets = (0..count)
+                .map(|s| {
+                    let set = read(list + s * 8).unwrap_or(0);
+                    let inner = read(set + 0x10).unwrap_or(0);
+                    let n = read32(inner + 4).unwrap_or(0).min(6) as usize;
+                    let d = read32(set + 0x2c).unwrap_or(0).min(6) as usize;
+                    let st = read32(set + 0x4c).unwrap_or(0).min(6) as usize;
+                    format!(
+                        "[{} on{} +{:#x} e({}) d({}) s({})]",
+                        read32(set + 0x1c).unwrap_or(0xffff_ffff),
+                        read8(set + 0x41).unwrap_or(0xff),
+                        read(set).unwrap_or(0).wrapping_sub(base),
+                        hex(read(inner + 8).unwrap_or(0), n * 12),
+                        hex(read(set + 0x30).unwrap_or(0), d * 8),
+                        hex(read(set + 0x50).unwrap_or(0), st * 8)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            tracing::info!(
+                name,
+                sets = %sets,
+                value = %hex(command + 0xd0, 0x40),
+                value_tail = %hex(command + 0x110, 0x10),
+                flags = %hex(command + 0x158, 8),
+                player_device = %hex(base + 0xab778d0 + 0x3810, 4),
+                player_last = %hex(base + 0xab778d0 + 0x3844, 4),
+                last_input = %hex(base + 0x9ab14c0, 4),
+                "input probe: watch command"
+            );
+        }
+        if ![0x79, 0x47, 0x0d].into_iter().any(held) {
+            return;
+        }
+        let slot = base + HANDLES + 396 * 4;
+        let (Some(word), Some(carried)) = (read32(slot), read8(slot + 2)) else { return };
+        let handle = (word & 0xffff) as usize;
+        if handle == 0 || carried != generation {
+            return;
+        }
+        let command = base_command(commands, handle);
+        let set = read(command + 8).and_then(read).unwrap_or(0);
+        let states = read32(set + 0x4c).unwrap_or(0);
+        let state_data = read(set + 0x50).unwrap_or(0);
+        // The manager's map of sources (+0x2f0): find a source's record.
+        let map = base + 0xab77b90 + 0x2f0;
+        let groups = read32(map).unwrap_or(0);
+        let data = read(map + 8).unwrap_or(0);
+        let record = |source: u32| -> String {
+            for g in 0..groups.min(4096) as usize {
+                let group = data + g * 0x790;
+                for k in 0..16 {
+                    if read8(group + k).is_some_and(|c| c & 0x80 == 0) && read32(group + 0x10 + k * 0x78) == Some(source) {
+                        return hex(group + 0x10 + k * 0x78, 0x78);
+                    }
+                }
+            }
+            "none".into()
+        };
+        let inner = read(set + 0x10).unwrap_or(0);
+        let entries = read(inner + 8).unwrap_or(0);
+        let n = read32(inner + 4).unwrap_or(0).min(4) as usize;
+        let devices = read32(set + 0x2c).unwrap_or(0).min(4) as usize;
+        // The command's value (+0xd0, returned by +0x14501bc50 when +0x158
+        // bit 2 is set): +0xd4 count, +0xd8 records of 0x30 (+4 value),
+        // +0x110 scale, +0x115 on, +0x116, +0x118 flags. Every set's state.
+        let value_records = read(command + 0xd8).unwrap_or(0);
+        let record0 = if value_records != 0 { hex(value_records, 0x30) } else { "none".into() };
+        let sets = read32(command + 4).unwrap_or(0).min(8) as usize;
+        let set_list = read(command + 8).unwrap_or(0);
+        let all_sets = (0..sets)
+            .map(|s| {
+                let set = read(set_list + s * 8).unwrap_or(0);
+                format!(
+                    "{}:{}/n{}/d{}",
+                    read32(set + 0x1c).unwrap_or(0xffff_ffff),
+                    read8(set + 0x41).unwrap_or(0xff),
+                    read(set + 0x10).and_then(|inner| read32(inner + 4)).unwrap_or(0),
+                    read32(set + 0x2c).unwrap_or(0)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        tracing::info!(
+            value = %hex(command + 0xd0, 0x50),
+            flags = %hex(command + 0x158, 8),
+            record0 = %record0,
+            sets = %all_sets,
+            "input probe: watch FRONTEND_ACCEPT value"
+        );
+        tracing::info!(
+            set_state = read32(set + 0x1c).unwrap_or(0xffff_ffff),
+            on = read8(set + 0x41).unwrap_or(0xff),
+            entries = %hex(entries, n * 12),
+            devices = %hex(read(set + 0x30).unwrap_or(0), devices * 8),
+            last_input = %hex(base + 0xab7b114, 8),
+            command = %hex(command + 0x28, 0x38),
+            entry_states = %hex(state_data, states.min(4) as usize * 8),
+            g = %record(0x47),
+            a = %record(0x3006),
+            "input probe: watch FRONTEND_ACCEPT"
+        );
+    }
+
+    fn base_command(commands: usize, handle: usize) -> usize {
+        commands + handle * 0x160
+    }
+
+    /// F9 pressed (`VICTORY_INPUT_PROBE=1`), two seconds apart at least:
+    /// the commands in service now (any of their sets on, +0x41) and those
+    /// active (+0x115), by number. The title puts in service the sets of
+    /// the place the player is in (on foot, a vehicle, the water...): taken
+    /// in each, they tell which commands are which place's actions, for
+    /// keys by action.
+    pub(super) fn snapshot() {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if std::env::var_os("VICTORY_INPUT_PROBE").is_none_or(|v| v != "1") {
+            return;
+        }
+        // SAFETY: plain query.
+        if unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x78) } >= 0 {
+            return;
+        }
+        let now = super::now();
+        let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < 2_000_000 {
+            return;
+        }
+        LAST.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+        let Some(base) = image() else { return };
+        let (Some(commands), Some(generation)) = (read(base + COMMANDS), read8(base + GENERATION)) else { return };
+        let mut on = Vec::new();
+        let mut active = Vec::new();
+        for number in 0..COMMAND_COUNT as usize {
+            let slot = base + HANDLES + number * 4;
+            let (Some(word), Some(carried)) = (read32(slot), read8(slot + 2)) else { continue };
+            let handle = (word & 0xffff) as usize;
+            if handle == 0 || carried != generation {
+                continue;
+            }
+            let command = base_command(commands, handle);
+            if read8(command + 0x115) == Some(1) {
+                active.push(number.to_string());
+            }
+            let sets = read32(command + 4).unwrap_or(0).min(8) as usize;
+            let list = read(command + 8).unwrap_or(0);
+            if (0..sets).filter_map(|s| read(list + s * 8)).any(|set| read8(set + 0x41) == Some(1)) {
+                on.push(number.to_string());
+            }
+        }
+        let taken = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::info!(taken, in_service = on.len(), active = active.len(), on = %on.join(" "), active_numbers = %active.join(" "), "input probe: F9 context snapshot");
+    }
+
+    pub(super) fn dump_once() {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if std::env::var_os("VICTORY_INPUT_PROBE").is_none_or(|v| v != "1") {
+            return;
+        }
+        // F12 held: the player picks the moment (the commands are made
+        // once the game runs, not at the title screen).
+        // SAFETY: plain query.
+        if unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x7b) } >= 0 {
+            return;
+        }
+        // Each press of F12, two seconds apart at least.
+        let now = super::now();
+        let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+        if last != 0 && now.saturating_sub(last) < 2_000_000 {
+            return;
+        }
+        LAST.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+        tracing::info!("input probe: F12 seen");
+        (|| {
+            let mut frames = [std::ptr::null_mut::<c_void>(); 8];
+            // SAFETY: writes at most `frames.len()` pointers.
+            let n = unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut())
+            } as usize;
+            let Some(base) = frames[..n].iter().filter_map(|f| image_of(*f as usize)).find(|b| frames[..n].iter().any(|f| (*f as usize).wrapping_sub(*b) == KEYS_READ)) else {
+                tracing::warn!("input probe: the title's image not found from the keys' read; listeners not listed");
+                return;
+            };
+            let mut node = read(base + LIST).unwrap_or(0);
+            tracing::info!(base = format_args!("{base:#x}"), head = format_args!("{node:#x}"), "input probe: the input manager's listeners");
+            let mut count = 0;
+            while node != 0 && count < 64 {
+                let (Some(context), Some(function), Some(next)) = (read(node), read(node + 8), read(node + 16)) else {
+                    tracing::warn!(node = format_args!("{node:#x}"), "input probe: a listener node not readable");
+                    break;
+                };
+                let table = if context != 0 { read(context).unwrap_or(0) } else { 0 };
+                let rva = |a: usize| if a >= base && a < base + 0x1000_0000 { format!("+{:#x}", a - base) } else { format!("{a:#x}") };
+                tracing::info!(
+                    index = count,
+                    function = %rva(function),
+                    context = %rva(context),
+                    context_table = %rva(table),
+                    "input probe: listener"
+                );
+                node = next;
+                count += 1;
+            }
+            tracing::info!(count, "input probe: listeners listed");
+            bindings(base);
+            tables(base);
+            commands(base);
+        })();
+    }
+
+    /// Every command with a live handle and its sources, by set (A or A+B,
+    /// `/` between sets): which pad inputs, keys and mouse inputs move
+    /// each command now, to find each action of the title's controls among
+    /// the commands (their numbers index the name table, +0x6191240; two
+    /// numbers on one command show as `same as`).
+    fn commands(base: usize) {
+        let (Some(commands), Some(generation)) = (read(base + COMMANDS), read8(base + GENERATION)) else {
+            tracing::warn!("input probe: the manager's commands not readable");
+            return;
+        };
+        let names = read(base + NAMES).map(|_| base + NAMES);
+        let mut seen: Vec<(usize, u32)> = Vec::new();
+        let mut listed = 0;
+        for number in 0..COMMAND_COUNT {
+            let slot = base + HANDLES + number as usize * 4;
+            let (Some(word), Some(carried)) = (read32(slot), read8(slot + 2)) else { continue };
+            let handle = (word & 0xffff) as usize;
+            if handle == 0 || carried != generation {
+                continue;
+            }
+            let command = base_command(commands, handle);
+            let hash = names.and_then(|n| read32(n + number as usize * 4)).unwrap_or(0);
+            if let Some(&(_, first)) = seen.iter().find(|(c, _)| *c == command) {
+                tracing::info!(number, hash = format_args!("{hash:#010x}"), same_as = first, "input probe: command map");
+                continue;
+            }
+            seen.push((command, number));
+            let (Some(sets), Some(list)) = (read32(command + 4), read(command + 8)) else { continue };
+            let mut text = String::new();
+            let mut owners = String::new();
+            for s in 0..sets.min(8) as usize {
+                let Some(set) = read(list + s * 8) else { break };
+                // The set's owner (+8, what made it) and its mode (+0x10 of
+                // the owner), state (+0x1c) and on (+0x41): sets of one
+                // place may share an owner.
+                let owner = read(set + 8).unwrap_or(0);
+                owners.push_str(&format!(
+                    " {owner:#x}:{}:{}:{}",
+                    read32(owner + 0x10).unwrap_or(0xffff_ffff),
+                    read32(set + 0x1c).unwrap_or(0xffff_ffff),
+                    read8(set + 0x41).unwrap_or(0xff)
+                ));
+                let inner = read(set + 0x10).unwrap_or(0);
+                let n = read32(inner + 4).unwrap_or(0);
+                let entries = read(inner + 8).unwrap_or(0);
+                if !text.is_empty() {
+                    text.push_str(" /");
+                }
+                for e in 0..n.min(12) as usize {
+                    let at = entries + e * 12;
+                    let (a, b) = (read32(at).unwrap_or(0), read32(at + 4).unwrap_or(0xf000));
+                    if b == 0xf000 {
+                        text.push_str(&format!(" {a:#x}"));
+                    } else {
+                        text.push_str(&format!(" {a:#x}+{b:#x}"));
+                    }
+                }
+            }
+            listed += 1;
+            tracing::info!(number, hash = format_args!("{hash:#010x}"), handle, sets, sources = %text, owners = %owners, "input probe: command map");
+        }
+        tracing::info!(listed, aliases = seen.len(), "input probe: command map done");
+    }
+}
+
+/// Kinds our devices do not have: no count, no state (each slot probed).
+extern "system" fn nothing<const SLOT: u32>(_: *const c_void) -> usize {
+    probe("reading method, slot", SLOT);
     0
 }
 
@@ -1082,24 +2188,24 @@ static READING: Table<25> = Table([
     sequence_number as *const (),   // 0x20
     reading_timestamp as *const (), // 0x28
     reading_device as *const (),    // 0x30
-    nothing as *const (),           // 0x38 raw report
-    nothing as *const (),           // 0x40 controller axes, buttons, switches
-    nothing as *const (),           // 0x48
-    nothing as *const (),           // 0x50
-    nothing as *const (),           // 0x58
-    nothing as *const (),           // 0x60
-    nothing as *const (),           // 0x68
+    nothing::<0x38> as *const (),           // 0x38 raw report
+    nothing::<0x40> as *const (),           // 0x40 controller axes, buttons, switches
+    nothing::<0x48> as *const (),           // 0x48
+    nothing::<0x50> as *const (),           // 0x50
+    nothing::<0x58> as *const (),           // 0x58
+    nothing::<0x60> as *const (),           // 0x60
+    nothing::<0x68> as *const (),           // 0x68
     key_count as *const (),         // 0x70
     key_state as *const (),         // 0x78
-    nothing as *const (),           // 0x80 mouse
-    nothing as *const (),           // 0x88 touch
-    nothing as *const (),           // 0x90
-    nothing as *const (),           // 0x98 motion
-    nothing as *const (),           // 0xa0 arcade stick
-    nothing as *const (),           // 0xa8 flight stick
+    mouse_state as *const (),               // 0x80 mouse
+    nothing::<0x88> as *const (),           // 0x88 touch
+    nothing::<0x90> as *const (),           // 0x90
+    nothing::<0x98> as *const (),           // 0x98 motion
+    nothing::<0xa0> as *const (),           // 0xa0 arcade stick
+    nothing::<0xa8> as *const (),           // 0xa8 flight stick
     gamepad_state as *const (),     // 0xb0
-    nothing as *const (),           // 0xb8 racing wheel
-    nothing as *const (),           // 0xc0 UI navigation
+    nothing::<0xb8> as *const (),           // 0xb8 racing wheel
+    nothing::<0xc0> as *const (),           // 0xc0 UI navigation
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1121,7 +2227,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardLayout, MAPVK_VK_TO_VSC_EX, MapVirtualKeyExW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1200,9 +2306,7 @@ mod host {
             #[cfg(feature = "diagnostics")]
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
+                    pad.buttons |= super::controls::pad(&[u32::from(vk)]).buttons;
                 }
             }
             Some(pad)
@@ -1223,16 +2327,24 @@ mod host {
                     .collect();
                 down.extend(held);
             }
+            // The layout of the window that has the keys (the player's, say
+            // AZERTY), not this thread's.
+            // SAFETY: plain queries; a null window gives the default layout.
+            let layout = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut())) };
             down.into_iter()
                 .map(|vk| KeyState {
                     // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                    scan_code: unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, layout) },
                     virtual_key: vk,
                     // shortcut: no characters (code point 0);
                     // the title reads scan codes and virtual keys only.
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        fn mouse(&mut self) -> Option<MouseState> {
+            raw::state()
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1287,8 +2399,296 @@ mod host {
             .collect()
     }
 
+    /// The host's mouse through Raw Input (`VICTORY_MOUSE=0`: no mouse). A
+    /// thread of its own owns a message-only window that takes the mouse's
+    /// reports whatever window has focus (`RIDEV_INPUTSINK`); moves, buttons
+    /// and wheels count only while one of our windows has it. Raw counts, no
+    /// pointer acceleration: what a mouse reports, as GameInput gives it.
+    mod raw {
+        use std::sync::LazyLock;
+        use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::Input::{
+            GetRawInputData, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK,
+            RegisterRawInputDevices,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
+            RegisterClassW, WM_INPUT, WNDCLASSW,
+        };
+
+        use super::super::MouseState;
+        use super::focused;
+
+        static X: AtomicI64 = AtomicI64::new(0);
+        static Y: AtomicI64 = AtomicI64::new(0);
+        static WHEEL_X: AtomicI64 = AtomicI64::new(0);
+        static WHEEL_Y: AtomicI64 = AtomicI64::new(0);
+        static BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+        /// Raw Input's button flags, down and up, in GameInput's bit order.
+        const BUTTON_FLAGS: [(u16, u16); 5] = [(0x1, 0x2), (0x4, 0x8), (0x10, 0x20), (0x40, 0x80), (0x100, 0x200)];
+        const RI_MOUSE_WHEEL: u16 = 0x400;
+        const RI_MOUSE_HWHEEL: u16 = 0x800;
+        const MOUSE_MOVE_ABSOLUTE: u16 = 0x1;
+        /// `RAWINPUTHEADER` on 64-bit hosts, then `RAWMOUSE`.
+        const HEADER: usize = 24;
+
+        fn on() -> bool {
+            std::env::var_os("VICTORY_MOUSE").is_none_or(|v| v != "0")
+        }
+
+        /// The mouse now, the reports' thread started on first use.
+        pub(super) fn state() -> Option<MouseState> {
+            static STARTED: LazyLock<bool> = LazyLock::new(|| {
+                if !on() {
+                    return false;
+                }
+                std::thread::Builder::new().name("raw mouse".into()).spawn(reports).is_ok()
+            });
+            if !*STARTED {
+                return None;
+            }
+            capture();
+            Some(MouseState {
+                buttons: if focused() { BUTTONS.load(Ordering::Relaxed) } else { 0 },
+                position_x: X.load(Ordering::Relaxed),
+                position_y: Y.load(Ordering::Relaxed),
+                wheel_x: WHEEL_X.load(Ordering::Relaxed),
+                wheel_y: WHEEL_Y.load(Ordering::Relaxed),
+                ..Default::default()
+            })
+        }
+
+        /// `VICTORY_MOUSE_CAPTURE=0` leaves the cursor free. Otherwise, while
+        /// one of our windows is really in front (whatever
+        /// `VICTORY_INPUT_ANY_FOCUS` says), the cursor is hidden and kept at
+        /// the window's middle: raw reports keep coming, it cannot leave the
+        /// window. It shows, free, while the settings page of ours is shown
+        /// (it is clicked) and while the camera does not answer the player
+        /// (`super::super::page::camera_active`: the first screens, the
+        /// menus); Alt+Tab frees it while another window is in front.
+        fn capture() {
+            use std::sync::atomic::{AtomicBool, AtomicIsize};
+
+            use windows_sys::Win32::Foundation::{POINT, RECT};
+            use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+            use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                ClipCursor, GWLP_WNDPROC, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+                SetCursorPos, SetWindowLongPtrW,
+            };
+            static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_CAPTURE").is_none_or(|v| v != "0"));
+            /// We hold it now (to free it once on leaving).
+            static HELD: AtomicBool = AtomicBool::new(false);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            /// The window we answer the cursor's shape for, and its own
+            /// procedure.
+            static SUBCLASSED: AtomicIsize = AtomicIsize::new(0);
+            let free = || {
+                if HELD.swap(false, Ordering::Relaxed) {
+                    HIDDEN.store(false, Ordering::Relaxed);
+                    // SAFETY: lets the cursor go anywhere.
+                    unsafe { ClipCursor(std::ptr::null()) };
+                }
+            };
+            // SAFETY: plain queries; our own window's procedure and the
+            // cursor's place. A stale window just fails.
+            unsafe {
+                let window = GetForegroundWindow();
+                let mut process = 0;
+                GetWindowThreadProcessId(window, &mut process);
+                let mut rect: RECT = std::mem::zeroed();
+                if window.is_null() || process != GetCurrentProcessId() || GetClientRect(window, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
+                    free();
+                    return;
+                }
+                let ours = procedure_with_cursor as *const () as isize;
+                if SUBCLASSED.load(Ordering::Relaxed) != window as isize {
+                    // Its own procedure kept first, so that no message
+                    // finds ours without it.
+                    let own = GetWindowLongPtrW(window, GWLP_WNDPROC);
+                    if own != 0 && own != ours {
+                        OWN_PROCEDURE.store(own, Ordering::Relaxed);
+                        SetWindowLongPtrW(window, GWLP_WNDPROC, ours);
+                    }
+                    SUBCLASSED.store(window as isize, Ordering::Relaxed);
+                }
+                // (The window's procedure is ours even with the cursor left
+                // free: our settings page takes its wheel from it.)
+                if !*ON {
+                    return;
+                }
+                // Our settings page is clicked, and where the camera does
+                // not answer (the first screens, the menus) the cursor is
+                // the player's: it shows there.
+                if super::super::page::SHOWN.load(Ordering::Relaxed) || super::super::page::camera_active() != Some(true) {
+                    if HELD.load(Ordering::Relaxed) {
+                        // Put back where the page's rows are, not on the last place it was held.
+                        let mut middle = POINT { x: rect.right / 2, y: rect.bottom / 2 };
+                        ClientToScreen(window, &mut middle);
+                        SetCursorPos(middle.x, middle.y);
+                    }
+                    free();
+                    return;
+                }
+                // The client area's middle on the screen: the cursor cannot
+                // leave it between two polls.
+                let mut top_left = POINT { x: rect.right / 2 - 1, y: rect.bottom / 2 - 1 };
+                let mut bottom_right = POINT { x: rect.right / 2 + 1, y: rect.bottom / 2 + 1 };
+                if ClientToScreen(window, &mut top_left) != 0 && ClientToScreen(window, &mut bottom_right) != 0 {
+                    let clip = RECT { left: top_left.x, top: top_left.y, right: bottom_right.x, bottom: bottom_right.y };
+                    HIDDEN.store(true, Ordering::Relaxed);
+                    let clipped = ClipCursor(&clip) != 0;
+                    SetCursorPos(top_left.x + 1, top_left.y + 1);
+                    HELD.store(true, Ordering::Relaxed);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            clipped,
+                            subclassed = SUBCLASSED.load(Ordering::Relaxed) != 0,
+                            "raw mouse: the cursor is hidden and held in the window's middle (free on our settings page and in other windows; VICTORY_MOUSE_CAPTURE=0 leaves it free)"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// The cursor is hidden over our window while [`capture`] holds it.
+        static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        /// The window's own procedure, called for everything else.
+        static OWN_PROCEDURE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+        /// Our window's procedure in front of its own: the cursor's shape
+        /// over the client area (none while held, the arrow otherwise), and
+        /// the wheel's turns counted for our settings page (some mice turn
+        /// it in messages only, not in raw reports).
+        unsafe extern "system" fn procedure_with_cursor(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{CallWindowProcW, HTCLIENT, IDC_ARROW, LoadCursorW, SetCursor, WM_MOUSEWHEEL, WM_SETCURSOR, WNDPROC};
+            if message == WM_MOUSEWHEEL {
+                super::super::page::WHEEL.fetch_add(i64::from((wparam >> 16) as u16 as i16), Ordering::Relaxed);
+            }
+            if message == WM_SETCURSOR && (lparam & 0xffff) as u32 == HTCLIENT {
+                // SAFETY: the system's arrow, or none.
+                unsafe { SetCursor(if HIDDEN.load(Ordering::Relaxed) { std::ptr::null_mut() } else { LoadCursorW(std::ptr::null_mut(), IDC_ARROW) }) };
+                return 1;
+            }
+            let own = OWN_PROCEDURE.load(Ordering::Relaxed);
+            // SAFETY: the procedure the window had before ours (kept right
+            // after ours went in; until then the default one), with the
+            // message as it came.
+            unsafe {
+                if own == 0 {
+                    return windows_sys::Win32::UI::WindowsAndMessaging::DefWindowProcW(window, message, wparam, lparam);
+                }
+                let own: WNDPROC = std::mem::transmute::<isize, WNDPROC>(own);
+                CallWindowProcW(own, window, message, wparam, lparam)
+            }
+        }
+
+        fn reports() {
+            let class: Vec<u16> = "victory raw mouse\0".encode_utf16().collect();
+            // SAFETY: a window class and a message-only window of our own,
+            // and the messages of this thread's queue.
+            unsafe {
+                let instance = GetModuleHandleW(std::ptr::null());
+                let mut window_class: WNDCLASSW = std::mem::zeroed();
+                window_class.lpfnWndProc = Some(procedure);
+                window_class.hInstance = instance;
+                window_class.lpszClassName = class.as_ptr();
+                RegisterClassW(&window_class);
+                let window = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    class.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    instance,
+                    std::ptr::null(),
+                );
+                if window.is_null() {
+                    tracing::warn!(error = %std::io::Error::last_os_error(), "no window for the raw mouse: no mouse");
+                    return;
+                }
+                let device = RAWINPUTDEVICE {
+                    usUsagePage: 1, // generic desktop
+                    usUsage: 2,     // mouse
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: window,
+                };
+                if RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                    tracing::warn!(error = %std::io::Error::last_os_error(), "raw mouse not registered: no mouse");
+                    return;
+                }
+                tracing::info!("raw mouse: reports taken");
+                let mut message: MSG = std::mem::zeroed();
+                while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+
+        unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            if message == WM_INPUT {
+                take(lparam);
+            }
+            // SAFETY: the default handling, which also frees the report.
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+
+        fn take(lparam: LPARAM) {
+            let mut bytes = [0u8; 64];
+            let mut size = bytes.len() as u32;
+            // SAFETY: room for `size` bytes; the handle is the message's.
+            let n = unsafe {
+                GetRawInputData(lparam as HRAWINPUT, RID_INPUT, bytes.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32)
+            };
+            if n == u32::MAX || (n as usize) < HEADER + 20 {
+                return;
+            }
+            let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+            let i32_at = |at: usize| i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            // `dwType` 0: a mouse's report.
+            if i32_at(0) != 0 || !focused() {
+                return;
+            }
+            let flags = u16_at(HEADER);
+            let buttons = u16_at(HEADER + 4);
+            let data = u16_at(HEADER + 6) as i16;
+            if flags & MOUSE_MOVE_ABSOLUTE == 0 {
+                X.fetch_add(i64::from(i32_at(HEADER + 12)), Ordering::Relaxed);
+                Y.fetch_add(i64::from(i32_at(HEADER + 16)), Ordering::Relaxed);
+            }
+            for (bit, (down, up)) in BUTTON_FLAGS.iter().enumerate() {
+                if buttons & down != 0 {
+                    BUTTONS.fetch_or(1 << bit, Ordering::Relaxed);
+                }
+                if buttons & up != 0 {
+                    BUTTONS.fetch_and(!(1 << bit), Ordering::Relaxed);
+                }
+            }
+            if buttons & RI_MOUSE_WHEEL != 0 {
+                WHEEL_Y.fetch_add(i64::from(data), Ordering::Relaxed);
+            }
+            if buttons & RI_MOUSE_HWHEEL != 0 {
+                WHEEL_X.fetch_add(i64::from(data), Ordering::Relaxed);
+            }
+        }
+    }
+
     /// The foreground window is one of ours (the title's or our fallback).
     fn focused() -> bool {
+        // `VICTORY_INPUT_ANY_FOCUS=1`: keys count whatever window has focus
+        // (tests driven from outside, whose tool keeps the focus).
+        if std::env::var_os("VICTORY_INPUT_ANY_FOCUS").is_some_and(|v| v == "1") {
+            return true;
+        }
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
@@ -1335,6 +2735,7 @@ mod tests {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        mouse: Option<MouseState>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1349,6 +2750,28 @@ mod tests {
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
+        fn mouse(&mut self) -> Option<MouseState> {
+            self.0.lock().unwrap().mouse
+        }
+    }
+
+    #[test]
+    fn the_mouse_is_a_device_of_its_own_with_readings() {
+        let (hub, host) = fake();
+        assert!(!hub.state().slots[MOUSE].connected);
+        host.lock().unwrap().mouse = Some(MouseState { buttons: 0x1, position_x: 5, position_y: -3, wheel_y: 120, ..Default::default() });
+        hub.poll();
+        let log = Log::default();
+        register(hub, MOUSE_KIND, 2, &log);
+        assert_eq!(*log.lock().unwrap(), [(MOUSE, STATUS_CONNECTED, 0)]);
+        let state = hub.state();
+        let reading = state.slots[MOUSE].history.back().unwrap();
+        assert_eq!(reading.kind(), MOUSE_KIND);
+        let mut out = MouseState::default();
+        assert!(mouse_state(&**reading, &mut out));
+        assert_eq!((out.buttons, out.position_x, out.position_y, out.wheel_y), (0x1, 5, -3, 120));
+        // No mouse reading for a keyboard or a pad.
+        assert_eq!(key_count(&**reading), 0);
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
@@ -1362,6 +2785,8 @@ mod tests {
         (hub, host)
     }
 
+    /// A key held (the stand-in pad goes by virtual key; the scan code is
+    /// an unused one).
     fn key(virtual_key: u8) -> KeyState {
         KeyState {
             scan_code: u32::from(virtual_key) + 0x100,
@@ -1548,8 +2973,10 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        // The default table: Z forward, Enter A, C R3, the right button LT.
+        let keys = vec![key(b'Z'), key(0x0D), key(b'C'), key(b'P')];
         host.lock().unwrap().keys = keys.clone();
+        host.lock().unwrap().mouse = Some(MouseState { buttons: 0x2, ..Default::default() });
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
         let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
@@ -1565,10 +2992,9 @@ mod tests {
         assert_eq!(
             pad(r),
             PadState {
-                buttons: A,
+                buttons: A | RIGHT_STICK,
                 left_y: 1.0,
-                right_x: 1.0,
-                right_trigger: 1.0,
+                left_trigger: 1.0,
                 ..Default::default()
             }
         );
@@ -1585,7 +3011,7 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
         let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
             Value::Pad(p) => *p,
-            Value::Keys(_) => unreachable!(),
+            _ => unreachable!(),
         };
         host.lock().unwrap().keys = vec![key(b'D')];
         hub.poll();

@@ -21,16 +21,20 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+pub mod binding_sites;
 #[cfg(windows)]
 mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 pub mod frame_rate;
+pub mod input_sites;
+pub mod mouse_sites;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
+pub mod settings_tab;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -66,6 +70,10 @@ pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 pub use windows::{
     BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
 };
+
+/// The title's image once loaded (0 before): for code of ours that reads
+/// the title's memory by its build's offsets.
+pub static TITLE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;

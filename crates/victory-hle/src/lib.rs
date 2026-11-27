@@ -18,6 +18,19 @@ pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
 
 pub mod modules;
+
+/// The native keys' editor of the title's binding sets
+/// (`victory_loader::binding_sites`).
+#[cfg(windows)]
+pub fn native_keys() -> (victory_loader::binding_sites::Editor, victory_loader::binding_sites::After) {
+    modules::gameinput::native_keys_editor()
+}
+
+/// The native mouse's values for the title's keyboard and mouse device.
+#[cfg(windows)]
+pub fn native_mouse() -> victory_loader::mouse_sites::Axes {
+    modules::gameinput::native_mouse_axes
+}
 mod registry;
 pub mod runtime;
 

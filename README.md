@@ -148,6 +148,37 @@ Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
 
+### Keyboard and mouse (retail 1.0.2.1, off by default while tested)
+
+The title's own keyboard and mouse input, not a pad made of keys: each key goes
+into the title's bindings, the mouse moves the camera through the title's own
+mouse axes, and a **Clavier et souris** tab sits before the pad's in the
+title's Settings.
+
+```powershell
+scripts\play.ps1 -Exe <path> -More @{VICTORY_KBM_LISTEN='1'; VICTORY_KBM_TAB='1'; VICTORY_KEYBOARD_PAD='0'; VICTORY_MOUSE_CAPTURE='1'}
+```
+
+- `VICTORY_KBM_LISTEN=1`: the keys and the mouse are the title's own.
+- `VICTORY_KBM_TAB=1`: the Clavier et souris tab (keys by action and section,
+  mouse sensitivity, inverted look; Esc cancels a key being set, Delete clears it).
+- `VICTORY_KEYBOARD_PAD=0`: keys no longer drive a stand-in pad.
+- `VICTORY_MOUSE_CAPTURE=1`: the cursor is held and hidden while the camera
+  is the mouse's, and shown in menus (the pause menu's rows follow it and take
+  its click).
+
+The keys are kept in `controles.toml` beside the port (or where
+`VICTORY_CONTROLS` points), written with the defaults on the first run:
+Z/Q/S/D to move (AZERTY; the keys go by the layout), Space, Shift, Ctrl, E, R,
+the mouse buttons, Esc for the pause menu, Enter and Backspace in menus.
+A key changed in the tab applies to the bindings the title makes afterwards
+(its next screens and loads).
+
+Not there yet: a key is bound beside a pad button, so one key moves every
+action of that button; the mouse wheel; keyboard icons in place of the pad's;
+the mouse in menus other than the pause menu. A real pad used at the same time
+loses its sticks' direction.
+
 ## What is different here
 
 In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).

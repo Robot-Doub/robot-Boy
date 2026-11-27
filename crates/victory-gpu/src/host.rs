@@ -9245,6 +9245,8 @@ struct Presenter {
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
+    /// A picture of ours over the title's ([`crate::overlay`]).
+    overlay: crate::overlay::Drawer,
     panel: panel::Panel,
 }
 
@@ -9897,6 +9899,7 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            p.overlay.draw(self, copy, &back, (width, height), format);
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -10002,6 +10005,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                overlay: crate::overlay::Drawer::new(),
                 panel: panel::Panel::new(),
             })
         }
