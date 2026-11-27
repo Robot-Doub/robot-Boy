@@ -1,6 +1,8 @@
-# VIctory on an RX 7900 XTX
+# robot-Boy
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
+VIctory on an RX 7900 XTX ([avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX))
+with the title's own **keyboard and mouse** (see [Keyboard and mouse](#keyboard-and-mouse-retail-1021-off-by-default-while-tested)).
+That is a fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
 that runs an Xbox Series title natively on Windows from files the user supplies.
 
 ## The goal
@@ -107,8 +109,8 @@ model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
 tools, and your own dump of the title.
 
 ```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
+git clone <this repository's address> robot-Boy
+cd robot-Boy
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <path of your copy's executable>
